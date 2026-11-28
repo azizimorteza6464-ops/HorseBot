@@ -725,7 +725,12 @@ async def cmd_admin_panel(chat_id, c):
 
 async def api_get_json(pg, path):
     url = API_BASE + path
-    response = await pg.context.request.get(url, timeout=35000)
+    headers = {}
+    if A: headers["Authorization"] = f"Bearer {A}"
+    if D: headers["X-Device-Id"] = D
+    if U: headers["X-UDI"] = U
+    
+    response = await pg.context.request.get(url, timeout=35000, headers=headers)
     if not response.ok:
         raise RuntimeError(f"API {response.status}: {path}")
     try:
@@ -857,14 +862,10 @@ async def fetch_races_for_chat(chat_id, c):
             
             success = False
             last_error = None
+            # استفاده از wait_until="commit" برای جلوگیری از تایم‌اوت و بلوکه شدن
             for attempt in range(3):
                 try:
-                    if attempt == 0:
-                        await pg.goto(SITE_URL, timeout=30000, wait_until="domcontentloaded")
-                    elif attempt == 1:
-                        await pg.goto(SITE_URL, timeout=30000, wait_until="commit")
-                    else:
-                        await pg.goto(SITE_URL, timeout=45000, wait_until="domcontentloaded")
+                    await pg.goto(SITE_URL, timeout=25000, wait_until="commit")
                     success = True
                     break
                 except Exception as e:
@@ -875,8 +876,14 @@ async def fetch_races_for_chat(chat_id, c):
             if not success:
                 await c.bot.send_message(chat_id, f"❌ اتصال به سایت پس از ۳ تلاش ناموفق بود.\nخطا: <code>{html.escape(str(last_error)[:500])}</code>", parse_mode="HTML")
                 return None
+            
+            # جایگزین wait_until با حلقه بررسی وضعیت واقعی صفحه
+            await pg.wait_for_timeout(3000)
+            try:
+                await pg.wait_for_selector('main div.flex.items-start.user-select-none', timeout=10000)
+            except Exception:
+                pass # ادامه می‌دهیم شاید صفحه لاگین است
                 
-            await pg.wait_for_timeout(2000)
             body = clean_text(await pg.locator("body").inner_text())
             SITE_WEATHER_CACHE = extract_site_weather(body) or SITE_WEATHER_CACHE
             if "ورود" in body[:500] or "login" in body[:500].lower():
@@ -909,6 +916,8 @@ async def fetch_races_for_chat(chat_id, c):
                     print("Fallback date/city extraction failed:", e)
 
             try:
+                await pg.goto("https://asbdavani.app/racecards", timeout=30000, wait_until="commit")
+                await pg.wait_for_timeout(2000)
                 performance_rows = await fetch_racecard_performance(pg)
                 perf_by_id = {clean_text(x.get("horse_id")): x for x in performance_rows if x.get("horse_id")}
                 perf_by_name = {clean_text(x.get("name")): x for x in performance_rows if x.get("name")}
@@ -925,8 +934,8 @@ async def fetch_races_for_chat(chat_id, c):
                 print("racecard performance enrichment skipped:", repr(perf_error))
 
             try:
-                await pg.goto(SITE_URL, timeout=45000, wait_until="domcontentloaded")
-                await pg.wait_for_timeout(1500)
+                await pg.goto(SITE_URL, timeout=30000, wait_until="commit")
+                await pg.wait_for_timeout(2000)
                 dom_races = await get_all_races(pg)
                 for rno, horses in races.items():
                     dom_by_num = {safe_int(h.get("num")): h for h in dom_races.get(rno, [])}
