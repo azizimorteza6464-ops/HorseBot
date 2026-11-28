@@ -367,9 +367,14 @@ async def make_browser_context(p):
         ignore_https_errors=True,
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
-    # مسدود کردن منابع سنگین برای افزایش سرعت لود
-    await context.route("**/*.{png,jpg,jpeg,svg,woff,woff2,ttf,css}", lambda route: route.abort())
     
+    async def block_heavy_resources(route):
+        if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
+            await route.abort()
+        else:
+            await route.continue_()
+    await context.route("**/*", block_heavy_resources)
+
     cookies = []
     for name, value in (("auth_token", A), ("device_id", D), ("_udi", U)):
         if value:
@@ -850,7 +855,6 @@ async def fetch_races_for_chat(chat_id, c):
             browser, context = await make_browser_context(p)
             pg = await context.new_page()
             
-            # تلاش برای اتصال با مکانیزم Retry و Timeout های متفاوت
             success = False
             last_error = None
             for attempt in range(3):
