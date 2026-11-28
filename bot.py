@@ -29,12 +29,14 @@ R = os.environ.get("GITHUB_REPOSITORY")
 
 MY_ID = os.environ.get("ADMIN_ID", "184149177")
 
+# --- تنظیمات دکمه ارتباط با مدیر ---
 ADMIN_CONTACT_INFO = (
     "📞 <b>راه‌های ارتباط با مدیر:</b>\n\n"
     "آیدی تلگرام: @Your_Admin_Username\n"
     "شماره تماس: 09120000000\n\n"
     "💬 در ساعات ۹ صبح تا ۱۰ شب در خدمت شما هستیم."
 )
+# -----------------------------------------
 
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "6219861802290089")
 CARD_HOLDER = os.environ.get("CARD_HOLDER", "مرتضی عزیزی")
@@ -343,7 +345,7 @@ def get_confidence_level(horses, sources=None):
 # ======================== مرورگر و استخراج جدول ========================
 
 async def prepare_page(pg):
-    await pg.wait_for_timeout(1500)
+    await pg.wait_for_timeout(2500)
     try:
         await pg.keyboard.press("Escape")
     except Exception:
@@ -353,28 +355,22 @@ async def make_browser_context(p):
     browser = await p.chromium.launch(
         headless=True,
         args=[
-            "--no-sandbox", 
-            "--disable-dev-shm-usage", 
-            "--disable-gpu", 
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
             "--ignore-certificate-errors",
             "--disable-setuid-sandbox",
-            "--disable-blink-features=AutomationControlled"
+            "--disable-blink-features=AutomationControlled",
+            "--disable-web-security",
         ],
     )
     context = await browser.new_context(
-        viewport={"width": 1280, "height": 720},
+        viewport={"width": 1280, "height": 800},
         locale="fa-IR",
         ignore_https_errors=True,
+        bypass_csp=True,
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
-    
-    async def block_heavy_resources(route):
-        if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
-            await route.abort()
-        else:
-            await route.continue_()
-    await context.route("**/*", block_heavy_resources)
-
     cookies = []
     for name, value in (("auth_token", A), ("device_id", D), ("_udi", U)):
         if value:
@@ -468,8 +464,8 @@ async def get_all_races(pg):
 async def fetch_racecard_performance(pg):
     url = "https://asbdavani.app/racecards"
     try:
-        await pg.goto(url, timeout=45000, wait_until="commit")
-        await pg.wait_for_timeout(2000)
+        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+        await pg.wait_for_timeout(3500)
         rows = await pg.evaluate("""() => {
           const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
           const num = s => {
@@ -725,12 +721,7 @@ async def cmd_admin_panel(chat_id, c):
 
 async def api_get_json(pg, path):
     url = API_BASE + path
-    headers = {}
-    if A: headers["Authorization"] = f"Bearer {A}"
-    if D: headers["X-Device-Id"] = D
-    if U: headers["X-UDI"] = U
-    
-    response = await pg.context.request.get(url, timeout=35000, headers=headers)
+    response = await pg.context.request.get(url, timeout=35000)
     if not response.ok:
         raise RuntimeError(f"API {response.status}: {path}")
     try:
@@ -860,30 +851,29 @@ async def fetch_races_for_chat(chat_id, c):
             browser, context = await make_browser_context(p)
             pg = await context.new_page()
             
+            # تلاش برای اتصال با مکانیزم Retry و Timeout های متفاوت
             success = False
             last_error = None
-            # استفاده از wait_until="commit" برای جلوگیری از تایم‌اوت و بلوکه شدن
             for attempt in range(3):
                 try:
-                    await pg.goto(SITE_URL, timeout=25000, wait_until="commit")
+                    if attempt == 0:
+                        await pg.goto(SITE_URL, timeout=60000, wait_until="domcontentloaded")
+                    elif attempt == 1:
+                        await pg.goto(SITE_URL, timeout=60000, wait_until="commit")
+                    else:
+                        await pg.goto(SITE_URL, timeout=75000, wait_until="load")
                     success = True
                     break
                 except Exception as e:
                     last_error = e
                     print(f"Navigation attempt {attempt + 1} failed: {e}")
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(3)
 
             if not success:
                 await c.bot.send_message(chat_id, f"❌ اتصال به سایت پس از ۳ تلاش ناموفق بود.\nخطا: <code>{html.escape(str(last_error)[:500])}</code>", parse_mode="HTML")
                 return None
-            
-            # جایگزین wait_until با حلقه بررسی وضعیت واقعی صفحه
-            await pg.wait_for_timeout(3000)
-            try:
-                await pg.wait_for_selector('main div.flex.items-start.user-select-none', timeout=10000)
-            except Exception:
-                pass # ادامه می‌دهیم شاید صفحه لاگین است
                 
+            await pg.wait_for_timeout(5000)
             body = clean_text(await pg.locator("body").inner_text())
             SITE_WEATHER_CACHE = extract_site_weather(body) or SITE_WEATHER_CACHE
             if "ورود" in body[:500] or "login" in body[:500].lower():
@@ -916,8 +906,6 @@ async def fetch_races_for_chat(chat_id, c):
                     print("Fallback date/city extraction failed:", e)
 
             try:
-                await pg.goto("https://asbdavani.app/racecards", timeout=30000, wait_until="commit")
-                await pg.wait_for_timeout(2000)
                 performance_rows = await fetch_racecard_performance(pg)
                 perf_by_id = {clean_text(x.get("horse_id")): x for x in performance_rows if x.get("horse_id")}
                 perf_by_name = {clean_text(x.get("name")): x for x in performance_rows if x.get("name")}
@@ -934,8 +922,8 @@ async def fetch_races_for_chat(chat_id, c):
                 print("racecard performance enrichment skipped:", repr(perf_error))
 
             try:
-                await pg.goto(SITE_URL, timeout=30000, wait_until="commit")
-                await pg.wait_for_timeout(2000)
+                await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
+                await pg.wait_for_timeout(3000)
                 dom_races = await get_all_races(pg)
                 for rno, horses in races.items():
                     dom_by_num = {safe_int(h.get("num")): h for h in dom_races.get(rno, [])}
@@ -1264,8 +1252,8 @@ async def cmd_debug(u: Update, c: C):
             pages = [("home", SITE_URL), ("odds", SITE_URL.rstrip("/") + "/odds"), ("dorei", SITE_URL.rstrip("/") + "/dorei"), ("bets", SITE_URL.rstrip("/") + "/bets"), ("wallet", SITE_URL.rstrip("/") + "/wallet"), ("racecards", "https://asbdavani.app/racecards"), ("live", "https://asbdavani.app/live")]
             for label, url in pages:
                 try:
-                    await pg.goto(url, timeout=45000, wait_until="commit")
-                    await pg.wait_for_timeout(2000)
+                    await pg.goto(url, timeout=75000, wait_until="domcontentloaded")
+                    await pg.wait_for_timeout(3500)
                     with open(os.path.join(dump_dir, label + ".html"), "w", encoding="utf-8") as f: f.write(await pg.content())
                     try:
                         body_text = await pg.locator("body").inner_text(timeout=5000)
@@ -1276,8 +1264,8 @@ async def cmd_debug(u: Update, c: C):
             if tasks: await asyncio.gather(*tasks, return_exceptions=True)
             with open(os.path.join(dump_dir, "network_requests.json"), "w", encoding="utf-8") as f: json.dump(network_log, f, ensure_ascii=False, indent=2)
             try:
-                await pg.goto(SITE_URL, timeout=45000, wait_until="commit")
-                await pg.wait_for_timeout(1500)
+                await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
+                await pg.wait_for_timeout(3000)
                 races = await get_all_races(pg)
                 summary = "\n".join(f"R{r}: {len(hs)} اسب - " + "، ".join(x["n"] for x in hs) for r, hs in races.items())
                 if summary: await send_long_message(c, u.effective_chat.id, summary)
