@@ -29,14 +29,12 @@ R = os.environ.get("GITHUB_REPOSITORY")
 
 MY_ID = os.environ.get("ADMIN_ID", "184149177")
 
-# --- تنظیمات دکمه ارتباط با مدیر ---
 ADMIN_CONTACT_INFO = (
     "📞 <b>راه‌های ارتباط با مدیر:</b>\n\n"
     "آیدی تلگرام: @Your_Admin_Username\n"
     "شماره تماس: 09120000000\n\n"
     "💬 در ساعات ۹ صبح تا ۱۰ شب در خدمت شما هستیم."
 )
-# -----------------------------------------
 
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "6219861802290089")
 CARD_HOLDER = os.environ.get("CARD_HOLDER", "مرتضی عزیزی")
@@ -345,7 +343,7 @@ def get_confidence_level(horses, sources=None):
 # ======================== مرورگر و استخراج جدول ========================
 
 async def prepare_page(pg):
-    await pg.wait_for_timeout(2500)
+    await pg.wait_for_timeout(1500)
     try:
         await pg.keyboard.press("Escape")
     except Exception:
@@ -359,15 +357,19 @@ async def make_browser_context(p):
             "--disable-dev-shm-usage", 
             "--disable-gpu", 
             "--ignore-certificate-errors",
-            "--disable-setuid-sandbox"
+            "--disable-setuid-sandbox",
+            "--disable-blink-features=AutomationControlled"
         ],
     )
     context = await browser.new_context(
-        viewport={"width": 1440, "height": 1000},
+        viewport={"width": 1280, "height": 720},
         locale="fa-IR",
         ignore_https_errors=True,
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
+    # مسدود کردن منابع سنگین برای افزایش سرعت لود
+    await context.route("**/*.{png,jpg,jpeg,svg,woff,woff2,ttf,css}", lambda route: route.abort())
+    
     cookies = []
     for name, value in (("auth_token", A), ("device_id", D), ("_udi", U)):
         if value:
@@ -461,8 +463,8 @@ async def get_all_races(pg):
 async def fetch_racecard_performance(pg):
     url = "https://asbdavani.app/racecards"
     try:
-        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
-        await pg.wait_for_timeout(3500)
+        await pg.goto(url, timeout=45000, wait_until="commit")
+        await pg.wait_for_timeout(2000)
         rows = await pg.evaluate("""() => {
           const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
           const num = s => {
@@ -854,11 +856,11 @@ async def fetch_races_for_chat(chat_id, c):
             for attempt in range(3):
                 try:
                     if attempt == 0:
-                        await pg.goto(SITE_URL, timeout=45000, wait_until="domcontentloaded")
+                        await pg.goto(SITE_URL, timeout=30000, wait_until="domcontentloaded")
                     elif attempt == 1:
-                        await pg.goto(SITE_URL, timeout=45000, wait_until="commit")
+                        await pg.goto(SITE_URL, timeout=30000, wait_until="commit")
                     else:
-                        await pg.goto(SITE_URL, timeout=60000, wait_until="load")
+                        await pg.goto(SITE_URL, timeout=45000, wait_until="domcontentloaded")
                     success = True
                     break
                 except Exception as e:
@@ -870,7 +872,7 @@ async def fetch_races_for_chat(chat_id, c):
                 await c.bot.send_message(chat_id, f"❌ اتصال به سایت پس از ۳ تلاش ناموفق بود.\nخطا: <code>{html.escape(str(last_error)[:500])}</code>", parse_mode="HTML")
                 return None
                 
-            await pg.wait_for_timeout(4500)
+            await pg.wait_for_timeout(2000)
             body = clean_text(await pg.locator("body").inner_text())
             SITE_WEATHER_CACHE = extract_site_weather(body) or SITE_WEATHER_CACHE
             if "ورود" in body[:500] or "login" in body[:500].lower():
@@ -919,8 +921,8 @@ async def fetch_races_for_chat(chat_id, c):
                 print("racecard performance enrichment skipped:", repr(perf_error))
 
             try:
-                await pg.goto(SITE_URL, timeout=60000, wait_until="domcontentloaded")
-                await pg.wait_for_timeout(2200)
+                await pg.goto(SITE_URL, timeout=45000, wait_until="domcontentloaded")
+                await pg.wait_for_timeout(1500)
                 dom_races = await get_all_races(pg)
                 for rno, horses in races.items():
                     dom_by_num = {safe_int(h.get("num")): h for h in dom_races.get(rno, [])}
@@ -1249,8 +1251,8 @@ async def cmd_debug(u: Update, c: C):
             pages = [("home", SITE_URL), ("odds", SITE_URL.rstrip("/") + "/odds"), ("dorei", SITE_URL.rstrip("/") + "/dorei"), ("bets", SITE_URL.rstrip("/") + "/bets"), ("wallet", SITE_URL.rstrip("/") + "/wallet"), ("racecards", "https://asbdavani.app/racecards"), ("live", "https://asbdavani.app/live")]
             for label, url in pages:
                 try:
-                    await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
-                    await pg.wait_for_timeout(3500)
+                    await pg.goto(url, timeout=45000, wait_until="commit")
+                    await pg.wait_for_timeout(2000)
                     with open(os.path.join(dump_dir, label + ".html"), "w", encoding="utf-8") as f: f.write(await pg.content())
                     try:
                         body_text = await pg.locator("body").inner_text(timeout=5000)
@@ -1261,8 +1263,8 @@ async def cmd_debug(u: Update, c: C):
             if tasks: await asyncio.gather(*tasks, return_exceptions=True)
             with open(os.path.join(dump_dir, "network_requests.json"), "w", encoding="utf-8") as f: json.dump(network_log, f, ensure_ascii=False, indent=2)
             try:
-                await pg.goto(SITE_URL, timeout=60000, wait_until="domcontentloaded")
-                await pg.wait_for_timeout(3000)
+                await pg.goto(SITE_URL, timeout=45000, wait_until="commit")
+                await pg.wait_for_timeout(1500)
                 races = await get_all_races(pg)
                 summary = "\n".join(f"R{r}: {len(hs)} اسب - " + "، ".join(x["n"] for x in hs) for r, hs in races.items())
                 if summary: await send_long_message(c, u.effective_chat.id, summary)
