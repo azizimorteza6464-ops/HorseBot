@@ -29,14 +29,12 @@ R = os.environ.get("GITHUB_REPOSITORY")
 
 MY_ID = os.environ.get("ADMIN_ID", "184149177")
 
-# --- تنظیمات دکمه ارتباط با مدیر ---
 ADMIN_CONTACT_INFO = (
     "📞 <b>راه‌های ارتباط با مدیر:</b>\n\n"
     "آیدی تلگرام: @Your_Admin_Username\n"
     "شماره تماس: 09120000000\n\n"
     "💬 در ساعات ۹ صبح تا ۱۰ شب در خدمت شما هستیم."
 )
-# -----------------------------------------
 
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "6219861802290089")
 CARD_HOLDER = os.environ.get("CARD_HOLDER", "مرتضی عزیزی")
@@ -851,7 +849,6 @@ async def fetch_races_for_chat(chat_id, c):
             browser, context = await make_browser_context(p)
             pg = await context.new_page()
             
-            # تلاش برای اتصال با مکانیزم Retry و Timeout های متفاوت
             success = False
             last_error = None
             for attempt in range(3):
@@ -974,7 +971,6 @@ def format_round_result(round_no, res, detailed=False):
     msg += f"🎯 <b>اطمینان تحلیل:</b> {res['conf']}\n"
     msg += f"➖➖➖➖➖➖➖➖➖➖\n"
     
-    # لیست اسب‌ها و بخش detailed حذف شد تا خروجی تمیز باشد
     return msg
 
 async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_amount=None, is_reminder=False):
@@ -988,7 +984,6 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
     weather = await get_weather()
     available = sorted(races.keys())
     
-    # اگر دور خاصی خواسته شده بود اما در سایت نبود، لیست دورهای موجود را نشان بده
     if specific_round is not None:
         selected = [specific_round] if specific_round in races else []
         if not selected:
@@ -1008,7 +1003,6 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
         await c.bot.send_message(chat_id, "⚠️ هیچ دوری برای تحلیل یافت نشد.")
         return
 
-    # ساخت هدر پیام
     msg = "🏇 <b>تحلیل مسابقات اسب‌دوانی</b>\n"
     msg += "➖➖➖➖➖➖➖➖➖➖\n"
     
@@ -1029,7 +1023,6 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
         
     msg += "➖➖➖➖➖➖➖➖➖➖\n"
 
-    # تحلیل هر دور
     for r in selected:
         try:
             res = analyze_horses([dict(x) for x in races[r]])
