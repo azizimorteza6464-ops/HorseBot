@@ -29,12 +29,14 @@ R = os.environ.get("GITHUB_REPOSITORY")
 
 MY_ID = os.environ.get("ADMIN_ID", "184149177")
 
+# --- تنظیمات دکمه ارتباط با مدیر ---
 ADMIN_CONTACT_INFO = (
     "📞 <b>راه‌های ارتباط با مدیر:</b>\n\n"
     "آیدی تلگرام: @Your_Admin_Username\n"
     "شماره تماس: 09120000000\n\n"
     "💬 در ساعات ۹ صبح تا ۱۰ شب در خدمت شما هستیم."
 )
+# -----------------------------------------
 
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "6219861802290089")
 CARD_HOLDER = os.environ.get("CARD_HOLDER", "مرتضی عزیزی")
@@ -44,7 +46,6 @@ REF_REWARD_DAYS = 3
 TRIAL_DAYS = 1
 
 SITE_URL = "https://mosharekat.asbdavani.app/"
-RACECARDS_URL = "https://asbdavani.app/racecards"
 API_BASE = "https://api-mosharekat.asbdavani.app/api/v1"
 CACHE_TTL = 45
 COOLDOWN = 60
@@ -461,8 +462,9 @@ async def get_all_races(pg):
     return all_data
 
 async def fetch_racecard_performance(pg):
+    url = "https://asbdavani.app/racecards"
     try:
-        await pg.goto(RACECARDS_URL, timeout=60000, wait_until="domcontentloaded")
+        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
         await pg.wait_for_timeout(3500)
         rows = await pg.evaluate("""() => {
           const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
@@ -946,32 +948,62 @@ def format_round_result(round_no, res, detailed=False):
     probs = [round(h["model_prob"], 1) for h in res["horses"]]
     is_equal_prob = len(set(probs)) == 1
 
-    if not has_data or is_equal_prob:
+    if not has_data:
         return (
-            f"\n🏁 <b>دور {round_no}</b>\n"
-            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"\n🏁 <b>دور R{round_no}</b>\n"
+            f"━━━━━━━━━━━━━━\n"
             f"⚠️ <b>داده‌های این دور هنوز کامل منتشر نشده است.</b>\n"
             f"ربات نمی‌تواند با اطمینان پیش‌بر، میان‌بر و پی‌بر را مشخص کند.\n"
             f"لطفاً کمی بعد مجدداً تلاش کنید.\n"
-            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"━━━━━━━━━━━━━━\n"
         )
 
     msg = (
-        f"\n🏁 <b>دور {round_no}</b>\n"
-        f"➖➖➖➖➖➖➖➖➖➖\n"
-        f"🥇 <b>پیش‌بر:</b> {w['num']}-{html.escape(str(w['n']))} <code>({w['model_prob']:.1f}%)</code>\n"
-        f"🥈 <b>میان‌بر:</b> {p['num']}-{html.escape(str(p['n']))} <code>({p['model_prob']:.1f}%)</code>\n"
-        f"🥉 <b>پی‌بر:</b> {s['num']}-{html.escape(str(s['n']))} <code>({s['model_prob']:.1f}%)</code>\n"
+        f"\n🏁 <b>تحلیل دور R{round_no}</b>\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"🥇 <b>پیش‌بر:</b>  <code>{w['num']}-{html.escape(str(w['n']))}</code>  <b>({w['model_prob']:.1f}٪)</b>\n"
+        f"🥈 <b>میان‌بر:</b>  <code>{p['num']}-{html.escape(str(p['n']))}</code>  <b>({p['model_prob']:.1f}٪)</b>\n"
+        f"🥉 <b>پی‌بر:</b>  <code>{s['num']}-{html.escape(str(s['n']))}</code>  <b>({s['model_prob']:.1f}٪)</b>\n"
+        f"━━━━━━━━━━━━━━\n"
     )
     
     if res["q"]:
         q = res["q"]
-        msg += f"👥 <b>دوقلوی اصلی:</b> {q['h1']['num']}-{html.escape(str(q['h1']['n']))} + {q['h2']['num']}-{html.escape(str(q['h2']['n']))} <code>({q['prob']:.1f}%)</code>\n"
-    
+        msg += f"👥 <b>دوقلوی اصلی:</b>  <code>{q['h1']['num']}-{html.escape(str(q['h1']['n']))} + {q['h2']['num']}-{html.escape(str(q['h2']['n']))}</code>  <b>({q['prob']:.1f}٪)</b>\n"
+    else:
+        msg += "👥 <b>دوقلوی اصلی:</b> ناموجود\n"
+        
     msg += f"🎯 <b>اطمینان تحلیل:</b> {res['conf']}\n"
-    msg += f"➖➖➖➖➖➖➖➖➖➖\n"
     
-    return msg
+    if not res.get("model_signal"):
+        msg += "ℹ️ <i>سابقه فرم/چابکسوار کامل نبود؛ احتمال‌ها ترکیبی از ضرایب و مشارکت هستند.</i>\n"
+    if not res["market_available"]:
+        msg += "ℹ️ <i>ضرایب پیش‌بر کامل دریافت نشد.</i>\n"
+    
+    if detailed:
+        msg += "\n📊 <b>رتبه‌بندی اسب‌ها:</b>\n"
+        msg += "━━━━━━━━━━━━━━\n"
+        for rank, h in enumerate(res["horses"], 1):
+            model_p = f"{h['model_prob']:.1f}%"
+            odd_win = f"{safe_float(h.get('pishbar_odd')):.2f}" if safe_float(h.get('pishbar_odd')) else "—"
+            odd_place = f"{safe_float(h.get('paybar_odd')):.2f}" if safe_float(h.get('paybar_odd')) else "—"
+            ev_win = f"{h['win_ev']:+.1f}%" if h.get('win_ev') is not None else "—"
+            form = html.escape(str(h.get('perf') or '—'))
+            jockey = html.escape(str(h.get('j') or 'نامشخص'))
+            jockey_display = "❓ نامشخص" if jockey == 'نامشخص' else f"🏇 {jockey}"
+            
+            msg += (
+                f"\n<b>{rank}. شماره {h['num']} - {html.escape(str(h['n']))}</b>\n"
+                f"   🎯 مدل: <code>{model_p}</code> | 📈 ارزش: <code>{ev_win}</code>\n"
+                f"   💰 ضریب برد: <code>{odd_win}</code> | 💰 ضریب مکان: <code>{odd_place}</code>\n"
+                f"   📜 فرم: <code>{form}</code> | ⚖️ وزن: {h.get('weight', '—')}\n"
+                f"   {jockey_display}\n"
+            )
+            if h.get('ior') is not None and h.get('ior') != 0:
+                msg += f"   📊 IOR: {h.get('ior')}\n"
+            msg += "   ─────\n"
+            
+    return msg + "━━━━━━━━━━━━━━\n"
 
 async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_amount=None, is_reminder=False):
     if (await get_github_var("AUTO_UPDATE", "true")).lower() == "false" and not is_reminder:
@@ -983,45 +1015,27 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
         return
     weather = await get_weather()
     available = sorted(races.keys())
-    
     if specific_round is not None:
         selected = [specific_round] if specific_round in races else []
-        if not selected:
-            await c.bot.send_message(
-                chat_id, 
-                f"⚠️ دور درخواستی (R{specific_round}) در جدول فعلی وجود ندارد.\n"
-                f"دورهای موجود در سایت: {', '.join('R'+str(x) for x in available)}\n\n"
-                "💡 *توجه:* اگر مسابقات امروز هنوز در سایت بارگذاری نشده‌اند، لطفاً کمی بعد دوباره تلاش کنید."
-            )
-            return
     elif all_rounds:
         selected = available
     else:
         selected = []
 
     if not selected:
-        await c.bot.send_message(chat_id, "⚠️ هیچ دوری برای تحلیل یافت نشد.")
+        await c.bot.send_message(chat_id, "⚠️ دور درخواستی در جدول فعلی وجود ندارد.\n" f"دورهای موجود: {', '.join('R'+str(x) for x in available)}")
         return
 
     msg = "🏇 <b>تحلیل مسابقات اسب‌دوانی</b>\n"
-    msg += "➖➖➖➖➖➖➖➖➖➖\n"
-    
+    msg += "━━━━━━━━━━━━━━━━━━━━\n"
     if RACE_DAY_INFO.get("city"):
-        city_name = RACE_DAY_INFO.get('city', 'نامشخص')
-        date_str = RACE_DAY_INFO.get("date", "")
-        full_date = format_full_date(date_str)
-        
-        if "None" in full_date or not date_str:
-            full_date = format_full_date(datetime.now().strftime("%Y-%m-%d"))
-
-        msg += f"📍 <b>میدان:</b> {city_name}\n"
+        full_date = format_full_date(RACE_DAY_INFO.get("date", ""))
+        msg += f"📍 <b>میدان:</b> {RACE_DAY_INFO['city']}\n"
         msg += f"📅 <b>تاریخ:</b> {full_date}\n"
-        
-    msg += f"🌤 {weather}\n"
+    msg += f"🌤 <b>آب و هوا:</b> {weather}\n"
     if bet_amount:
         msg += f"💰 <b>سرمایه:</b> <code>{bet_amount:,}</code> تومان\n"
-        
-    msg += "➖➖➖➖➖➖➖➖➖➖\n"
+    msg += "━━━━━━━━━━━━━━━━━━━━\n"
 
     for r in selected:
         try:
@@ -1031,7 +1045,6 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
                 await save_to_history(res, r)
         except Exception as e:
             msg += f"\n🏁 دور R{r}: ⚠️ تحلیل نشد ({clean_text(e)})\n"
-    
     msg += "\n⚠️ تحلیل آماری تضمین نتیجه نیست."
     await send_long_message(c, chat_id, msg)
 
