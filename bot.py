@@ -29,14 +29,12 @@ R = os.environ.get("GITHUB_REPOSITORY")
 
 MY_ID = os.environ.get("ADMIN_ID", "184149177")
 
-# --- تنظیمات دکمه ارتباط با مدیر ---
 ADMIN_CONTACT_INFO = (
     "📞 <b>راه‌های ارتباط با مدیر:</b>\n\n"
     "آیدی تلگرام: @Your_Admin_Username\n"
     "شماره تماس: 09120000000\n\n"
     "💬 در ساعات ۹ صبح تا ۱۰ شب در خدمت شما هستیم."
 )
-# -----------------------------------------
 
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "6219861802290089")
 CARD_HOLDER = os.environ.get("CARD_HOLDER", "مرتضی عزیزی")
@@ -118,7 +116,7 @@ def format_full_date(date_str):
         dt = datetime.strptime(base, "%Y-%m-%d")
         jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
         weekday = WEEKDAYS_FA.get(dt.weekday(), "")
-        return f"{weekday} {jy}/{jm:02d}/{jd:02d} شمسی ( {dt.strftime('%Y-%m-%d')} میلادی )"
+        return f"{weekday} {jy}/{jm:02d}/{jd:02d} شمسی"
     except Exception:
         return str(date_str)
 
@@ -263,7 +261,7 @@ async def get_weather():
         temp = current.get("temperature_2m")
         wind = current.get("wind_speed_10m")
         if temp is not None and wind is not None:
-            return f"🌡 دما: {temp}°C | 💨 باد: {wind} km/h"
+            return f"🌡 {temp}°C | 💨 {wind} km/h"
     except Exception as e:
         print("weather fallback failed:", repr(e))
     return "🌤 اطلاعات هوا دریافت نشد."
@@ -275,7 +273,7 @@ def extract_site_weather(body_text):
     if temp and wind:
         t = temp.group(1).replace(",", ".")
         w = wind.group(1).replace(",", ".")
-        return f"🌡 دما: {t}°C | 💨 باد: {w} km/h"
+        return f"🌡 {t}°C | 💨 {w} km/h"
     return None
 
 def decayed_form(perf_str, decay=0.85):
@@ -511,6 +509,63 @@ async def fetch_racecard_performance(pg):
     except Exception as e:
         print("racecard performance scrape failed:", repr(e))
         return []
+
+async def fetch_racecard_table(pg):
+    url = "https://asbdavani.app/racecards"
+    try:
+        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+        await pg.wait_for_timeout(3500)
+        rows = await pg.evaluate("""() => {
+            const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
+            const num = s => {
+                s = String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+                const m = s.match(/\\d+(?:[.,]\\d+)?/); return m ? Number(m[0].replace(',','.')) : null;
+            };
+            const tables = Array.from(document.querySelectorAll('table'));
+            let output = {};
+            for (const table of tables) {
+                let round = null;
+                const parent = table.closest('div.border.border-gray-200.rounded-lg');
+                if (parent) {
+                    const titleEl = parent.querySelector('.bg-indigo-600');
+                    if (titleEl) {
+                        const t = titleEl.innerText.trim();
+                        const m = t.match(/دور\\s*(\\d+)/);
+                        if (m) round = Number(m[1]);
+                    }
+                }
+                if (!round) continue;
+                const trs = Array.from(table.querySelectorAll('tbody tr'));
+                const horses = [];
+                for (const tr of trs) {
+                    const tds = Array.from(tr.querySelectorAll('td'));
+                    if (tds.length < 4) continue;
+                    const nameCell = tds[0].innerText.trim();
+                    const mNum = nameCell.match(/^([0-9۰-۹]+)/);
+                    const num = mNum ? Number(mNum[1].replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))) : null;
+                    const name = nameCell.replace(/^[0-9۰-۹]+/, '').trim();
+                    
+                    const weightText = tds[2]?.innerText || '';
+                    const weightM = weightText.match(/([0-9۰-۹]+)/);
+                    const weight = weightM ? Number(weightM[1].replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))) : null;
+                    
+                    const perfText = tds[2]?.innerText || '';
+                    const perfM = perfText.match(/([1-5](?:-[1-5])+)/);
+                    const perf = perfM ? perfM[1] : null;
+
+                    const jockeyText = tds[3]?.innerText || '';
+                    const jockey = clean(jockeyText.split('\\n')[0]);
+
+                    if (num !== null) horses.push({ num, n: name, weight, perf, j: jockey });
+                }
+                if (horses.length) output[round] = horses;
+            }
+            return output;
+        }""")
+        return rows or {}
+    except Exception as e:
+        print("racecard table scrape failed:", repr(e))
+        return {}
 
 # ======================== تحلیل هر دور ========================
 
@@ -903,6 +958,27 @@ async def fetch_races_for_chat(chat_id, c):
                         RACE_DAY_INFO["date"] = datetime.now().strftime("%Y-%m-%d")
                 except Exception as e:
                     print("Fallback date/city extraction failed:", e)
+
+            # Scrape Racecards Table first to get basic data if API is delayed
+            try:
+                table_data = await fetch_racecard_table(pg)
+                if table_data:
+                    for rno, horses in table_data.items():
+                        if rno not in races:
+                            races[rno] = []
+                        # merge or override
+                        existing_by_num = {h['num']: h for h in races[rno]}
+                        for th in horses:
+                            if th['num'] in existing_by_num:
+                                # update existing
+                                existing_by_num[th['num']]['n'] = th.get('n') or existing_by_num[th['num']]['n']
+                                existing_by_num[th['num']]['weight'] = th.get('weight') or existing_by_num[th['num']]['weight']
+                                existing_by_num[th['num']]['perf'] = th.get('perf') or existing_by_num[th['num']]['perf']
+                                existing_by_num[th['num']]['j'] = th.get('j') or existing_by_num[th['num']]['j']
+                            else:
+                                races[rno].append(th)
+            except Exception as table_err:
+                print("Racecard table enrichment skipped:", repr(table_err))
 
             try:
                 performance_rows = await fetch_racecard_performance(pg)
