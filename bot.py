@@ -266,16 +266,6 @@ async def get_weather():
         print("weather fallback failed:", repr(e))
     return "🌤 اطلاعات هوا دریافت نشد."
 
-def extract_site_weather(body_text):
-    text = clean_text(body_text)
-    temp = re.search(r"(?:دما|temperature|temp)\s*[:：]?\s*(-?\d+(?:[.,]\d+)?)\s*°?\s*C", text, re.I)
-    wind = re.search(r"(?:باد|wind)\s*[:：]?\s*(\d+(?:[.,]\d+)?)\s*(?:km\s*/\s*h|kmh|کیلومتر\s*/?\s*ساعت)", text, re.I)
-    if temp and wind:
-        t = temp.group(1).replace(",", ".")
-        w = wind.group(1).replace(",", ".")
-        return f"🌡 {t}°C | 💨 {w} km/h"
-    return None
-
 def decayed_form(perf_str, decay=0.85):
     if not perf_str:
         return 0.0
@@ -458,57 +448,6 @@ async def get_all_races(pg):
             })
         all_data[race["round"]] = horses
     return all_data
-
-async def fetch_racecard_performance(pg):
-    url = "https://asbdavani.app/racecards"
-    try:
-        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
-        await pg.wait_for_timeout(3500)
-        rows = await pg.evaluate("""() => {
-          const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
-          const num = s => {
-            s = String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
-            const m = s.match(/\\d+(?:[.,]\\d+)?/); return m ? Number(m[0].replace(',','.')) : null;
-          };
-          return Array.from(document.querySelectorAll('.race-card-item')).map(card => {
-            const a = card.querySelector('a.race-card-horse-name');
-            if (!a) return null;
-            const href = a.getAttribute('href') || '';
-            const idm = href.match(/\\/performance\\/horses\\/([^/?#]+)/);
-            const imgAlt = card.querySelector('.race-card-horse img')?.getAttribute('alt') || '';
-            const nm = imgAlt.match(/([0-9۰-۹]+)\\s*$/);
-            const number = nm ? num(nm[1]) : null;
-            const rating = card.querySelector('.race-card-rating');
-            const spans = rating ? Array.from(rating.querySelectorAll(':scope > span')) : [];
-            const weightEl = spans.find(x => /kg/i.test(x.innerText || ''));
-            const weight = weightEl ? num(weightEl.innerText) : null;
-            const iorEl = rating?.querySelector('.ior');
-            const ior = iorEl ? num(iorEl.innerText) : null;
-            const perf = card.querySelector('.race-card-performance');
-            const perfSpans = perf ? Array.from(perf.querySelectorAll(':scope > span')).map(x => clean(x.innerText)) : [];
-            const ranks = (perfSpans[1] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[^0-9-]/g,'');
-            const stat = (perfSpans[2] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
-            const statm = stat.match(/(\\d+)\\s*[-–]\\s*(\\d+)\\s*[-–]\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
-            const jockeyBox = card.querySelector('.race-card-jockey');
-            const coachEl = card.querySelector('a.race-card-coach');
-            const owner = jockeyBox ? clean(Array.from(jockeyBox.children).find(x => !x.matches('a'))?.innerText) : '';
-            const riderEl = card.querySelector('.race-card-rider, .race-card-jockey a.race-card-jockey, [class*="race-card-jockey"] [class*="rider"]');
-            const rider = riderEl ? clean(riderEl.innerText) : '';
-            const coach = coachEl ? clean(coachEl.innerText) : '';
-            const days = num(perfSpans[0]);
-            return {
-              horse_id: idm ? idm[1] : null, name: clean(a.innerText), number, weight, ior,
-              perf: ranks || null, days_since_last: days,
-              p1: statm ? Number(statm[1]) : null, p2: statm ? Number(statm[2]) : null,
-              p3: statm ? Number(statm[3]) : null, starts: statm ? Number(statm[4]) : null,
-              owner, coach, jockey: rider || null
-            };
-          }).filter(Boolean);
-        }""")
-        return rows or []
-    except Exception as e:
-        print("racecard performance scrape failed:", repr(e))
-        return []
 
 async def fetch_racecard_table(pg):
     url = "https://asbdavani.app/racecards"
@@ -934,43 +873,22 @@ async def fetch_races_for_chat(chat_id, c):
                 await c.bot.send_message(chat_id, "⚠️ نشست ورود سایت منقضی شده است.")
                 return None
 
+            races = {}
             try:
                 races = await fetch_api_races(pg)
             except Exception as api_error:
                 print(f"API failed, using fallback: {api_error}")
-                try:
-                    races = await get_all_races(pg)
-                except Exception as fallback_err:
-                    await c.bot.send_message(chat_id, f"❌ خطا در دریافت جدول از سایت:\n<code>{html.escape(str(fallback_err)[:800])}</code>", parse_mode="HTML")
-                    return None
-                
-                try:
-                    city_match = re.search(r"(?:کورس|مسابقات|میدان)\s*([^\n,]+)", body)
-                    if city_match:
-                        RACE_DAY_INFO["city"] = clean_text(city_match.group(1))
-                    else:
-                        RACE_DAY_INFO["city"] = "نامشخص (از صفحه اصلی)"
-                    
-                    date_match = re.search(r"(20\d{2}[-/]\d{1,2}[-/]\d{1,2})", body)
-                    if date_match:
-                        RACE_DAY_INFO["date"] = date_match.group(1)
-                    else:
-                        RACE_DAY_INFO["date"] = datetime.now().strftime("%Y-%m-%d")
-                except Exception as e:
-                    print("Fallback date/city extraction failed:", e)
 
-            # Scrape Racecards Table first to get basic data if API is delayed
+            # Scrape Racecards Table to get basic data (Targeted fallback for unopened days)
             try:
                 table_data = await fetch_racecard_table(pg)
                 if table_data:
                     for rno, horses in table_data.items():
                         if rno not in races:
                             races[rno] = []
-                        # merge or override
                         existing_by_num = {h['num']: h for h in races[rno]}
                         for th in horses:
                             if th['num'] in existing_by_num:
-                                # update existing
                                 existing_by_num[th['num']]['n'] = th.get('n') or existing_by_num[th['num']]['n']
                                 existing_by_num[th['num']]['weight'] = th.get('weight') or existing_by_num[th['num']]['weight']
                                 existing_by_num[th['num']]['perf'] = th.get('perf') or existing_by_num[th['num']]['perf']
@@ -981,28 +899,17 @@ async def fetch_races_for_chat(chat_id, c):
                 print("Racecard table enrichment skipped:", repr(table_err))
 
             try:
-                performance_rows = await fetch_racecard_performance(pg)
-                perf_by_id = {clean_text(x.get("horse_id")): x for x in performance_rows if x.get("horse_id")}
-                perf_by_name = {clean_text(x.get("name")): x for x in performance_rows if x.get("name")}
-                for horses in races.values():
-                    for horse in horses:
-                        perf = perf_by_id.get(clean_text(horse.get("external_id"))) or perf_by_name.get(clean_text(horse.get("n")))
-                        if not perf:
-                            continue
-                        for dest, srcfield in (("weight","weight"),("ior","ior"),("perf","perf"),("days_since_last","days_since_last"),("p1","p1"),("p2","p2"),("p3","p3"),("starts","starts"),("owner","owner"),("coach","coach"),("j","jockey")):
-                            val = perf.get(srcfield)
-                            if val not in (None, "", "ناموجود", "نامشخص"):
-                                horse[dest] = val
-            except Exception as perf_error:
-                print("racecard performance enrichment skipped:", repr(perf_error))
-
-            try:
                 await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
                 await pg.wait_for_timeout(3000)
                 dom_races = await get_all_races(pg)
-                for rno, horses in races.items():
-                    dom_by_num = {safe_int(h.get("num")): h for h in dom_races.get(rno, [])}
-                    for horse in horses:
+                for rno, horses in dom_races.items():
+                    if rno not in races:
+                        races[rno] = []
+                    if not races[rno]:
+                        races[rno] = horses
+                        continue
+                    dom_by_num = {safe_int(h.get("num")): h for h in horses}
+                    for horse in races[rno]:
                         extra = dom_by_num.get(safe_int(horse.get("num")), {})
                         for field in ("weight", "ior", "perf", "j"):
                             value = extra.get(field)
@@ -1010,6 +917,7 @@ async def fetch_races_for_chat(chat_id, c):
                                 horse[field] = value
             except Exception as dom_error:
                 print("DOM enrichment skipped:", repr(dom_error))
+                
             return races
     except Exception as e:
         await c.bot.send_message(chat_id, f"❌ دریافت جدول ناموفق بود:\n<code>{html.escape(str(e)[:800])}</code>", parse_mode="HTML")
@@ -1022,9 +930,9 @@ def format_round_result(round_no, res, detailed=False):
     w, p, s = res["w"], res["p"], res["s"]
     has_data = res.get("market_available") or res.get("survey_available") or res.get("model_signal")
     probs = [round(h["model_prob"], 1) for h in res["horses"]]
-    is_equal_prob = len(set(probs)) == 1
-
-    if not has_data:
+    
+    # به جای ارور دادن، تحلیل را با دیتای فرم انجام میدهیم
+    if not has_data and not probs:
         return (
             f"\n🏁 <b>دور R{round_no}</b>\n"
             f"━━━━━━━━━━━━━━\n"
@@ -1089,7 +997,6 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
     races = await fetch_races_for_chat(chat_id, c)
     if not races:
         return
-    weather = await get_weather()
     available = sorted(races.keys())
     if specific_round is not None:
         selected = [specific_round] if specific_round in races else []
@@ -1102,17 +1009,9 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
         await c.bot.send_message(chat_id, "⚠️ دور درخواستی در جدول فعلی وجود ندارد.\n" f"دورهای موجود: {', '.join('R'+str(x) for x in available)}")
         return
 
-    msg = "🏇 <b>تحلیل مسابقات اسب‌دوانی</b>\n"
-    msg += "━━━━━━━━━━━━━━━━━━━━\n"
-    if RACE_DAY_INFO.get("city"):
-        full_date = format_full_date(RACE_DAY_INFO.get("date", ""))
-        msg += f"📍 <b>میدان:</b> {RACE_DAY_INFO['city']}\n"
-        msg += f"📅 <b>تاریخ:</b> {full_date}\n"
-    msg += f"🌤 <b>آب و هوا:</b> {weather}\n"
-    if bet_amount:
-        msg += f"💰 <b>سرمایه:</b> <code>{bet_amount:,}</code> تومان\n"
-    msg += "━━━━━━━━━━━━━━━━━━━━\n"
-
+    # حذف کامل هدر (میدان، تاریخ، آب و هوا) طبق درخواست شما
+    msg = ""
+    
     for r in selected:
         try:
             res = analyze_horses([dict(x) for x in races[r]])
