@@ -1,3 +1,572 @@
+import os
+import re
+import sys
+import json
+import time
+import asyncio
+import itertools
+import html
+import zipfile
+from datetime import datetime, timedelta
+
+import httpx
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
+from telegram.ext import (
+    ApplicationBuilder as AB, ContextTypes as C,
+    CommandHandler as CH, CallbackQueryHandler,
+    MessageHandler, filters
+)
+from playwright.async_api import async_playwright as ap
+
+# ======================== تنظیمات ========================
+
+T = os.environ.get("BOT_TOKEN")
+A = os.environ.get("USER_TOKEN")
+D = os.environ.get("USER_DEVICE_ID")
+U = os.environ.get("USER_UDI")
+G = os.environ.get("GH_PAT")
+R = os.environ.get("GITHUB_REPOSITORY")
+
+MY_ID = os.environ.get("ADMIN_ID", "184149177")
+
+ADMIN_CONTACT_INFO = (
+    "📞 <b>راه‌های ارتباط با مدیر:</b>\n\n"
+    "آیدی تلگرام: @Your_Admin_Username\n"
+    "شماره تماس: 09120000000\n\n"
+    "💬 در ساعات ۹ صبح تا ۱۰ شب در خدمت شما هستیم."
+)
+
+CARD_NUMBER = os.environ.get("CARD_NUMBER", "6219861802290089")
+CARD_HOLDER = os.environ.get("CARD_HOLDER", "مرتضی عزیزی")
+SUB_PRICE = os.environ.get("SUB_PRICE", "250,000")
+
+REF_REWARD_DAYS = 3
+TRIAL_DAYS = 1
+
+SITE_URL = "https://mosharekat.asbdavani.app/"
+API_BASE = "https://api-mosharekat.asbdavani.app/api/v1"
+CACHE_TTL = 45
+COOLDOWN = 60
+_last_call = {}
+AR_CACHE = {}
+SITE_WEATHER_CACHE = None
+RACE_DAY_INFO = {}
+RUN_SECONDS = max(60, int(os.environ.get("RUN_SECONDS", "17400")))
+
+RANK_POINTS = {"1": 10, "2": 6, "3": 3, "4": 1, "5": 0.5}
+JOCKEY_TIERS = {
+    "S": ["رحمانی", "قهرمانی", "نوروزی"],
+    "A": ["وحدانی", "مرادی", "صوفیان", "خواجوی"],
+    "B": ["آقاجانی", "حیدری", "نصیری", "مسعودی"],
+    "C": ["احمدی", "رضایی"],
+}
+JOCKEY_POINTS = {"S": 10, "A": 7, "B": 4, "C": 2}
+
+WEEKDAYS_FA = {
+    0: "دوشنبه", 1: "سه‌شنبه", 2: "چهارشنبه", 3: "پنجشنبه",
+    4: "جمعه", 5: "شنبه", 6: "یکشنبه"
+}
+
+# ======================== ابزارهای عمومی ========================
+
+def clean_text(value):
+    value = str(value or "").replace("\u200c", " ").replace("\xa0", " ")
+    return re.sub(r"\s+", " ", value).strip()
+
+def normalize_digits(value):
+    table = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬", "01234567890123456789.,")
+    return str(value or "").translate(table)
+
+def safe_float(value):
+    if value is None:
+        return None
+    s = normalize_digits(value).replace(",", ".")
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    try:
+        return float(m.group()) if m else None
+    except Exception:
+        return None
+
+def safe_int(value):
+    n = safe_float(value)
+    return int(n) if n is not None else None
+
+def gregorian_to_jalali(gy, gm, gd):
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = 355666 + (365 * gy) + ((gy2 + 3) // 4) - ((gy2 + 99) // 100) + ((gy2 + 399) // 400) + gd + g_d_m[gm - 1]
+    jy = -1595 + (33 * (days // 12053))
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + (days // 31)
+        jd = 1 + (days % 31)
+    else:
+        jm = 7 + ((days - 186) // 30)
+        jd = 1 + ((days - 186) % 30)
+    return jy, jm, jd
+
+def format_full_date(date_str):
+    try:
+        base = str(date_str).split("T")[0]
+        dt = datetime.strptime(base, "%Y-%m-%d")
+        jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
+        weekday = WEEKDAYS_FA.get(dt.weekday(), "")
+        return f"{weekday} {jy}/{jm:02d}/{jd:02d} شمسی"
+    except Exception:
+        return str(date_str)
+
+def _split_safe(text, max_len=3900):
+    text = str(text)
+    chunks, current = [], ""
+    for line in text.splitlines() or [""]:
+        while len(line) > max_len:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:max_len])
+            line = line[max_len:]
+        candidate = current + ("\n" if current else "") + line
+        if len(candidate) > max_len:
+            if current:
+                chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks or [""]
+
+async def send_long_message(c, chat_id, text, max_len=3900):
+    for part in _split_safe(text, max_len):
+        try:
+            await c.bot.send_message(chat_id, "\u200f" + part, parse_mode="HTML")
+        except Exception:
+            plain = html.unescape(re.sub(r"<[^>]*>", "", part))
+            await c.bot.send_message(chat_id, "\u200f" + plain)
+        await asyncio.sleep(0.15)
+
+# ======================== GitHub Variables ========================
+
+async def get_github_var(var_name, default_val=""):
+    if not R or not G:
+        return default_val
+    try:
+        url = f"https://api.github.com/repos/{R}/actions/variables/{var_name}"
+        headers = {
+            "Authorization": f"Bearer {G}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        async with httpx.AsyncClient(timeout=20) as client:
+            res = await client.get(url, headers=headers)
+            if res.status_code == 200:
+                return res.json().get("value", default_val)
+    except Exception as e:
+        print("get_github_var:", e)
+    return default_val
+
+async def set_github_var(var_name, val):
+    if not R or not G:
+        return False
+    url = f"https://api.github.com/repos/{R}/actions/variables/{var_name}"
+    headers = {
+        "Authorization": f"Bearer {G}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            old = await client.get(url, headers=headers)
+            if old.status_code == 404:
+                res = await client.post(
+                    f"https://api.github.com/repos/{R}/actions/variables",
+                    headers=headers,
+                    json={"name": var_name, "value": str(val)},
+                )
+                return res.status_code in (201, 204)
+            if old.status_code != 200:
+                return False
+            res = await client.patch(
+                url, headers=headers,
+                json={"name": var_name, "value": str(val)},
+            )
+            return res.status_code in (200, 204)
+    except Exception:
+        return False
+
+async def get_allowed_users_dict():
+    raw = await get_github_var("ALLOWED_USERS", "{}")
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        result = {}
+        if raw and ("," in raw or raw.strip().isdigit()):
+            exp = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+            for uid in raw.split(","):
+                if uid.strip():
+                    result[uid.strip()] = exp
+        return result
+
+async def is_premium(chat_id):
+    if str(chat_id) == MY_ID:
+        return True
+    users = await get_allowed_users_dict()
+    exp = users.get(str(chat_id))
+    if not exp:
+        return False
+    try:
+        return datetime.now() <= datetime.strptime(exp, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return False
+
+async def add_vip_days(target_id, days):
+    users = await get_allowed_users_dict()
+    now = datetime.now()
+    try:
+        current = datetime.strptime(users.get(str(target_id), ""), "%Y-%m-%d %H:%M:%S")
+        if current < now:
+            current = now
+    except Exception:
+        current = now
+    expiry = (current + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    users[str(target_id)] = expiry
+    await set_github_var("ALLOWED_USERS", json.dumps(users, ensure_ascii=False))
+    return expiry
+
+async def get_referrals():
+    try:
+        result = json.loads(await get_github_var("REFERRALS", "{}"))
+        return result if isinstance(result, dict) else {}
+    except Exception:
+        return {}
+
+# ======================== هوا و مدل آماری ========================
+
+async def get_weather():
+    global SITE_WEATHER_CACHE
+    if SITE_WEATHER_CACHE:
+        return SITE_WEATHER_CACHE
+    try:
+        url = "https://api.open-meteo.com/v1/forecast?latitude=37.25&longitude=55.16&current=temperature_2m,wind_speed_10m&timezone=auto"
+        async with httpx.AsyncClient(timeout=18) as client:
+            res = await client.get(url)
+            res.raise_for_status()
+            current = res.json().get("current", {})
+        temp = current.get("temperature_2m")
+        wind = current.get("wind_speed_10m")
+        if temp is not None and wind is not None:
+            return f"🌡 {temp}°C | 💨 {wind} km/h"
+    except Exception as e:
+        print("weather fallback failed:", repr(e))
+    return "🌤 اطلاعات هوا دریافت نشد."
+
+def extract_site_weather(body_text):
+    text = clean_text(body_text)
+    temp = re.search(r"(?:دما|temperature|temp)\s*[:：]?\s*(-?\d+(?:[.,]\d+)?)\s*°?\s*C", text, re.I)
+    wind = re.search(r"(?:باد|wind)\s*[:：]?\s*(\d+(?:[.,]\d+)?)\s*(?:km\s*/\s*h|kmh|کیلومتر\s*/?\s*ساعت)", text, re.I)
+    if temp and wind:
+        t = temp.group(1).replace(",", ".")
+        w = wind.group(1).replace(",", ".")
+        return f"🌡 {t}°C | 💨 {w} km/h"
+    return None
+
+def decayed_form(perf_str, decay=0.85):
+    if not perf_str:
+        return 0.0
+    total = 0.0
+    for i, item in enumerate(str(perf_str).split("-")):
+        rank = item.strip()
+        if rank.isdigit():
+            total += RANK_POINTS.get(rank, 0) * (decay ** i)
+    return total
+
+def jockey_score(name):
+    name = clean_text(name)
+    for tier, names in JOCKEY_TIERS.items():
+        if any(x in name for x in names):
+            return JOCKEY_POINTS[tier]
+    return 0
+
+def power_probs(scores, power=1.8):
+    if not scores:
+        return []
+    values = [max(0.0001, float(x)) for x in scores]
+    powered = [x ** power for x in values]
+    total = sum(powered)
+    return [x / total for x in powered] if total else [1 / len(values)] * len(values)
+
+def quinella_prob(probs, i, j):
+    pi, pj = probs[i], probs[j]
+    if pi <= 0 or pj <= 0 or pi >= 1 or pj >= 1:
+        return 0.0
+    a = pi * pj / max(1e-9, 1 - pi)
+    b = pj * pi / max(1e-9, 1 - pj)
+    return min(1.0, a + b)
+
+def place_probability(probs, index, places=3):
+    if not probs or index < 0 or index >= len(probs):
+        return 0.0
+    places = max(1, min(int(places), len(probs)))
+    others = [i for i in range(len(probs)) if i != index]
+    total = 0.0
+    for n_before in range(places):
+        for order in itertools.permutations(others, n_before):
+            remaining = 1.0
+            probability = 1.0
+            for j in order:
+                probability *= probs[j] / max(1e-12, remaining)
+                remaining -= probs[j]
+            probability *= probs[index] / max(1e-12, remaining)
+            total += probability
+    return min(1.0, max(0.0, total))
+
+def get_confidence_level(horses, sources=None):
+    if not horses:
+        return "⚠️ پایین"
+    gap = horses[0].get("model_prob", 0) - (
+        horses[1].get("model_prob", 0) if len(horses) > 1 else 0
+    )
+    sources = sources or {}
+    quality = sum(bool(sources.get(k)) for k in ("market", "survey", "form", "stats"))
+    if quality >= 3 and gap >= 10:
+        return "🔥 نسبتاً بالا"
+    if quality >= 2 and gap >= 5:
+        return "⚖️ متوسط"
+    return "⚠️ پایین"
+
+# ======================== مرورگر و استخراج جدول ========================
+
+async def prepare_page(pg):
+    await pg.wait_for_timeout(2500)
+    try:
+        await pg.keyboard.press("Escape")
+    except Exception:
+        pass
+
+async def make_browser_context(p):
+    browser = await p.chromium.launch(
+        headless=True,
+        args=[
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--ignore-certificate-errors",
+            "--disable-setuid-sandbox",
+            "--disable-blink-features=AutomationControlled",
+            "--disable-web-security",
+        ],
+    )
+    context = await browser.new_context(
+        viewport={"width": 1280, "height": 800},
+        locale="fa-IR",
+        ignore_https_errors=True,
+        bypass_csp=True,
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+    cookies = []
+    for name, value in (("auth_token", A), ("device_id", D), ("_udi", U)):
+        if value:
+            cookies.append({"name": name, "value": value, "domain": ".asbdavani.app", "path": "/"})
+    if cookies:
+        await context.add_cookies(cookies)
+    return browser, context
+
+async def extract_race_columns(pg):
+    result = await pg.evaluate("""
+    () => {
+        const root = document.querySelector('main div.flex.items-start.user-select-none');
+        if (!root) return {error: 'race container not found', rounds: []};
+        const output = [];
+        const children = Array.from(root.children);
+        for (const col of children) {
+            const headerEl = col.querySelector(':scope > div:first-child');
+            const header = (headerEl?.innerText || '').trim();
+            const m = header.match(/^R\\s*(\\d+)$/i);
+            if (!m) continue;
+            const round = Number(m[1]);
+            const btns = Array.from(col.querySelectorAll(':scope > button'));
+            const horses = [];
+            btns.forEach((btn, idx) => {
+                const name = (btn.innerText || '').trim().replace(/\\s+/g, ' ');
+                if (!name) return;
+                const attrs = [btn.getAttribute('data-number'), btn.getAttribute('data-horse-number'), btn.getAttribute('aria-label'), btn.getAttribute('title')].filter(Boolean).join(' ');
+                const nm = attrs.match(/(?:اسب|horse|شماره)?\\s*#?\\s*(\\d{1,2})\\b/i);
+                horses.push({num: nm ? Number(nm[1]) : idx + 1, name: name, row: idx});
+            });
+            if (horses.length) output.push({round, horses});
+        }
+        output.sort((a,b) => a.round-b.round);
+        return {rounds: output};
+    }
+    """)
+    if result.get("error"):
+        raise ValueError(result["error"])
+    return result.get("rounds", [])
+
+async def extract_selected_horse_details(pg, round_no):
+    return await pg.evaluate("""(roundNo) => {
+        const root = document.querySelector('main div.flex.items-start.user-select-none');
+        if (!root) return [];
+        const cols = Array.from(root.children);
+        const col = cols.find(el => {
+            const h = el.querySelector(':scope > div:first-child');
+            return (h?.innerText || '').trim().toUpperCase() === 'R' + roundNo;
+        });
+        if (!col) return [];
+        return Array.from(col.querySelectorAll(':scope > button')).map((btn, i) => {
+            const text = (btn.innerText || '').trim();
+            const all = (btn.outerHTML || '') + ' ' + text;
+            const weightMatch = all.match(/(\\d+(?:\\.\\d+)?)\\s*kg/i);
+            const iorMatch = all.match(/(?:IOR|ضریب|امتیاز)\\s*[:：]?\\s*(\\d+(?:\\.\\d+)?)/i);
+            const perfMatch = all.match(/\\b([1-5](?:\\s*-\\s*[1-5]){1,8})\\b/);
+            return {
+                row: i,
+                weight: weightMatch ? Number(weightMatch[1]) : null,
+                ior: iorMatch ? Number(iorMatch[1]) : null,
+                perf: perfMatch ? perfMatch[1].replace(/\\s/g, '') : null
+            };
+        });
+    }""", round_no)
+
+async def get_all_races(pg):
+    await prepare_page(pg)
+    rounds = await extract_race_columns(pg)
+    if not rounds:
+        body = clean_text(await pg.locator("body").inner_text())
+        if "ورود" in body or "login" in body.lower():
+            raise PermissionError("کوکی ورود معتبر نیست.")
+        raise ValueError("جدول دورهای مسابقه پیدا نشد.")
+    all_data = {}
+    for race in rounds:
+        detail_rows = await extract_selected_horse_details(pg, race["round"])
+        detail_by_row = {x["row"]: x for x in detail_rows}
+        horses = []
+        for horse in race["horses"]:
+            d = detail_by_row.get(horse["row"], {})
+            horses.append({
+                "num": horse["num"], "n": clean_text(horse["name"]),
+                "weight": d.get("weight"), "ior": d.get("ior"),
+                "perf": d.get("perf") or "ناموجود", "j": "نامشخص",
+                "pishbar_odd": None, "miyanbar_odd": None, "paybar_odd": None,
+                "survey_percent": None, "scratched": False,
+            })
+        all_data[race["round"]] = horses
+    return all_data
+
+async def fetch_racecard_performance(pg):
+    url = "https://asbdavani.app/racecards"
+    try:
+        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+        await pg.wait_for_timeout(3500)
+        rows = await pg.evaluate("""() => {
+          const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
+          const num = s => {
+            s = String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+            const m = s.match(/\\d+(?:[.,]\\d+)?/); return m ? Number(m[0].replace(',','.')) : null;
+          };
+          return Array.from(document.querySelectorAll('.race-card-item')).map(card => {
+            const a = card.querySelector('a.race-card-horse-name');
+            if (!a) return null;
+            const href = a.getAttribute('href') || '';
+            const idm = href.match(/\\/performance\\/horses\\/([^/?#]+)/);
+            const imgAlt = card.querySelector('.race-card-horse img')?.getAttribute('alt') || '';
+            const nm = imgAlt.match(/([0-9۰-۹]+)\\s*$/);
+            const number = nm ? num(nm[1]) : null;
+            const rating = card.querySelector('.race-card-rating');
+            const spans = rating ? Array.from(rating.querySelectorAll(':scope > span')) : [];
+            const weightEl = spans.find(x => /kg/i.test(x.innerText || ''));
+            const weight = weightEl ? num(weightEl.innerText) : null;
+            const iorEl = rating?.querySelector('.ior');
+            const ior = iorEl ? num(iorEl.innerText) : null;
+            const perf = card.querySelector('.race-card-performance');
+            const perfSpans = perf ? Array.from(perf.querySelectorAll(':scope > span')).map(x => clean(x.innerText)) : [];
+            const ranks = (perfSpans[1] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[^0-9-]/g,'');
+            const stat = (perfSpans[2] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+            const statm = stat.match(/(\\d+)\\s*[-–]\\s*(\\d+)\\s*[-–]\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
+            const jockeyBox = card.querySelector('.race-card-jockey');
+            const coachEl = card.querySelector('a.race-card-coach');
+            const owner = jockeyBox ? clean(Array.from(jockeyBox.children).find(x => !x.matches('a'))?.innerText) : '';
+            const riderEl = card.querySelector('.race-card-rider, .race-card-jockey a.race-card-jockey, [class*="race-card-jockey"] [class*="rider"]');
+            const rider = riderEl ? clean(riderEl.innerText) : '';
+            const coach = coachEl ? clean(coachEl.innerText) : '';
+            const days = num(perfSpans[0]);
+            return {
+              horse_id: idm ? idm[1] : null, name: clean(a.innerText), number, weight, ior,
+              perf: ranks || null, days_since_last: days,
+              p1: statm ? Number(statm[1]) : null, p2: statm ? Number(statm[2]) : null,
+              p3: statm ? Number(statm[3]) : null, starts: statm ? Number(statm[4]) : null,
+              owner, coach, jockey: rider || null
+            };
+          }).filter(Boolean);
+        }""")
+        return rows or []
+    except Exception as e:
+        print("racecard performance scrape failed:", repr(e))
+        return []
+
+async def fetch_racecard_table(pg):
+    url = "https://asbdavani.app/racecards"
+    try:
+        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+        await pg.wait_for_timeout(3500)
+        rows = await pg.evaluate("""() => {
+            const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
+            const num = s => {
+                s = String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+                const m = s.match(/\\d+(?:[.,]\\d+)?/); return m ? Number(m[0].replace(',','.')) : null;
+            };
+            const tables = Array.from(document.querySelectorAll('table'));
+            let output = {};
+            for (const table of tables) {
+                let round = null;
+                const parent = table.closest('div.border.border-gray-200.rounded-lg');
+                if (parent) {
+                    const titleEl = parent.querySelector('.bg-indigo-600');
+                    if (titleEl) {
+                        const t = titleEl.innerText.trim();
+                        const m = t.match(/دور\\s*(\\d+)/);
+                        if (m) round = Number(m[1]);
+                    }
+                }
+                if (!round) continue;
+                const trs = Array.from(table.querySelectorAll('tbody tr'));
+                const horses = [];
+                for (const tr of trs) {
+                    const tds = Array.from(tr.querySelectorAll('td'));
+                    if (tds.length < 4) continue;
+                    const nameCell = tds[0].innerText.trim();
+                    const mNum = nameCell.match(/^([0-9۰-۹]+)/);
+                    const num = mNum ? Number(mNum[1].replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))) : null;
+                    const name = nameCell.replace(/^[0-9۰-۹]+/, '').trim();
+                    
+                    const weightText = tds[2]?.innerText || '';
+                    const weightM = weightText.match(/([0-9۰-۹]+)/);
+                    const weight = weightM ? Number(weightM[1].replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))) : null;
+                    
+                    const perfText = tds[2]?.innerText || '';
+                    const perfM = perfText.match(/([1-5](?:-[1-5])+)/);
+                    const perf = perfM ? perfM[1] : null;
+
+                    const jockeyText = tds[3]?.innerText || '';
+                    const jockey = clean(jockeyText.split('\\n')[0]);
+
+                    if (num !== null) horses.push({ num, n: name, weight, perf, j: jockey });
+                }
+                if (horses.length) output[round] = horses;
+            }
+            return output;
+        }""")
+        return rows or {}
+    except Exception as e:
+        print("racecard table scrape failed:", repr(e))
+        return {}
+
 # ======================== تحلیل هر دور ========================
 
 def _normalized_inverse_odds(horses, field="pishbar_odd"):
