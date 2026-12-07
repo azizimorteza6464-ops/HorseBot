@@ -44,6 +44,7 @@ REF_REWARD_DAYS = 3
 TRIAL_DAYS = 1
 
 SITE_URL = "https://mosharekat.asbdavani.app/"
+RACECARDS_URL = "https://asbdavani.app/racecards"
 API_BASE = "https://api-mosharekat.asbdavani.app/api/v1"
 CACHE_TTL = 45
 COOLDOWN = 60
@@ -266,16 +267,6 @@ async def get_weather():
         print("weather fallback failed:", repr(e))
     return "🌤 اطلاعات هوا دریافت نشد."
 
-def extract_site_weather(body_text):
-    text = clean_text(body_text)
-    temp = re.search(r"(?:دما|temperature|temp)\s*[:：]?\s*(-?\d+(?:[.,]\d+)?)\s*°?\s*C", text, re.I)
-    wind = re.search(r"(?:باد|wind)\s*[:：]?\s*(\d+(?:[.,]\d+)?)\s*(?:km\s*/\s*h|kmh|کیلومتر\s*/?\s*ساعت)", text, re.I)
-    if temp and wind:
-        t = temp.group(1).replace(",", ".")
-        w = wind.group(1).replace(",", ".")
-        return f"🌡 {t}°C | 💨 {w} km/h"
-    return None
-
 def decayed_form(perf_str, decay=0.85):
     if not perf_str:
         return 0.0
@@ -460,9 +451,8 @@ async def get_all_races(pg):
     return all_data
 
 async def fetch_racecard_performance(pg):
-    url = "https://asbdavani.app/racecards"
     try:
-        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+        await pg.goto(RACECARDS_URL, timeout=60000, wait_until="domcontentloaded")
         await pg.wait_for_timeout(3500)
         rows = await pg.evaluate("""() => {
           const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
@@ -511,9 +501,8 @@ async def fetch_racecard_performance(pg):
         return []
 
 async def fetch_racecard_table(pg):
-    url = "https://asbdavani.app/racecards"
     try:
-        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+        await pg.goto(RACECARDS_URL, timeout=60000, wait_until="domcontentloaded")
         await pg.wait_for_timeout(3500)
         rows = await pg.evaluate("""() => {
             const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
@@ -929,7 +918,6 @@ async def fetch_races_for_chat(chat_id, c):
                 
             await pg.wait_for_timeout(5000)
             body = clean_text(await pg.locator("body").inner_text())
-            SITE_WEATHER_CACHE = extract_site_weather(body) or SITE_WEATHER_CACHE
             if "ورود" in body[:500] or "login" in body[:500].lower():
                 await c.bot.send_message(chat_id, "⚠️ نشست ورود سایت منقضی شده است.")
                 return None
@@ -1288,7 +1276,7 @@ async def cmd_debug(u: Update, c: C):
                 except Exception as ex: network_log.append({"url": getattr(response, "url", ""), "error": str(ex)})
 
             pg.on("response", lambda response: tasks.append(asyncio.create_task(save_response(response))))
-            pages = [("home", SITE_URL), ("odds", SITE_URL.rstrip("/") + "/odds"), ("dorei", SITE_URL.rstrip("/") + "/dorei"), ("bets", SITE_URL.rstrip("/") + "/bets"), ("wallet", SITE_URL.rstrip("/") + "/wallet"), ("racecards", "https://asbdavani.app/racecards"), ("live", "https://asbdavani.app/live")]
+            pages = [("home", SITE_URL), ("odds", SITE_URL.rstrip("/") + "/odds"), ("dorei", SITE_URL.rstrip("/") + "/dorei"), ("bets", SITE_URL.rstrip("/") + "/bets"), ("wallet", SITE_URL.rstrip("/") + "/wallet"), ("racecards", RACECARDS_URL), ("live", "https://asbdavani.app/live")]
             for label, url in pages:
                 try:
                     await pg.goto(url, timeout=75000, wait_until="domcontentloaded")
