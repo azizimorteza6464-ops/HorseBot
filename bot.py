@@ -266,6 +266,16 @@ async def get_weather():
         print("weather fallback failed:", repr(e))
     return "🌤 اطلاعات هوا دریافت نشد."
 
+def extract_site_weather(body_text):
+    text = clean_text(body_text)
+    temp = re.search(r"(?:دما|temperature|temp)\s*[:：]?\s*(-?\d+(?:[.,]\d+)?)\s*°?\s*C", text, re.I)
+    wind = re.search(r"(?:باد|wind)\s*[:：]?\s*(\d+(?:[.,]\d+)?)\s*(?:km\s*/\s*h|kmh|کیلومتر\s*/?\s*ساعت)", text, re.I)
+    if temp and wind:
+        t = temp.group(1).replace(",", ".")
+        w = wind.group(1).replace(",", ".")
+        return f"🌡 {t}°C | 💨 {w} km/h"
+    return None
+
 def decayed_form(perf_str, decay=0.85):
     if not perf_str:
         return 0.0
@@ -448,6 +458,57 @@ async def get_all_races(pg):
             })
         all_data[race["round"]] = horses
     return all_data
+
+async def fetch_racecard_performance(pg):
+    url = "https://asbdavani.app/racecards"
+    try:
+        await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+        await pg.wait_for_timeout(3500)
+        rows = await pg.evaluate("""() => {
+          const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
+          const num = s => {
+            s = String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+            const m = s.match(/\\d+(?:[.,]\\d+)?/); return m ? Number(m[0].replace(',','.')) : null;
+          };
+          return Array.from(document.querySelectorAll('.race-card-item')).map(card => {
+            const a = card.querySelector('a.race-card-horse-name');
+            if (!a) return null;
+            const href = a.getAttribute('href') || '';
+            const idm = href.match(/\\/performance\\/horses\\/([^/?#]+)/);
+            const imgAlt = card.querySelector('.race-card-horse img')?.getAttribute('alt') || '';
+            const nm = imgAlt.match(/([0-9۰-۹]+)\\s*$/);
+            const number = nm ? num(nm[1]) : null;
+            const rating = card.querySelector('.race-card-rating');
+            const spans = rating ? Array.from(rating.querySelectorAll(':scope > span')) : [];
+            const weightEl = spans.find(x => /kg/i.test(x.innerText || ''));
+            const weight = weightEl ? num(weightEl.innerText) : null;
+            const iorEl = rating?.querySelector('.ior');
+            const ior = iorEl ? num(iorEl.innerText) : null;
+            const perf = card.querySelector('.race-card-performance');
+            const perfSpans = perf ? Array.from(perf.querySelectorAll(':scope > span')).map(x => clean(x.innerText)) : [];
+            const ranks = (perfSpans[1] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[^0-9-]/g,'');
+            const stat = (perfSpans[2] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+            const statm = stat.match(/(\\d+)\\s*[-–]\\s*(\\d+)\\s*[-–]\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
+            const jockeyBox = card.querySelector('.race-card-jockey');
+            const coachEl = card.querySelector('a.race-card-coach');
+            const owner = jockeyBox ? clean(Array.from(jockeyBox.children).find(x => !x.matches('a'))?.innerText) : '';
+            const riderEl = card.querySelector('.race-card-rider, .race-card-jockey a.race-card-jockey, [class*="race-card-jockey"] [class*="rider"]');
+            const rider = riderEl ? clean(riderEl.innerText) : '';
+            const coach = coachEl ? clean(coachEl.innerText) : '';
+            const days = num(perfSpans[0]);
+            return {
+              horse_id: idm ? idm[1] : null, name: clean(a.innerText), number, weight, ior,
+              perf: ranks || null, days_since_last: days,
+              p1: statm ? Number(statm[1]) : null, p2: statm ? Number(statm[2]) : null,
+              p3: statm ? Number(statm[3]) : null, starts: statm ? Number(statm[4]) : null,
+              owner, coach, jockey: rider || null
+            };
+          }).filter(Boolean);
+        }""")
+        return rows or []
+    except Exception as e:
+        print("racecard performance scrape failed:", repr(e))
+        return []
 
 async def fetch_racecard_table(pg):
     url = "https://asbdavani.app/racecards"
@@ -931,7 +992,6 @@ def format_round_result(round_no, res, detailed=False):
     has_data = res.get("market_available") or res.get("survey_available") or res.get("model_signal")
     probs = [round(h["model_prob"], 1) for h in res["horses"]]
     
-    # به جای ارور دادن، تحلیل را با دیتای فرم انجام میدهیم
     if not has_data and not probs:
         return (
             f"\n🏁 <b>دور R{round_no}</b>\n"
@@ -1009,9 +1069,8 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
         await c.bot.send_message(chat_id, "⚠️ دور درخواستی در جدول فعلی وجود ندارد.\n" f"دورهای موجود: {', '.join('R'+str(x) for x in available)}")
         return
 
-    # حذف کامل هدر (میدان، تاریخ، آب و هوا) طبق درخواست شما
-    msg = ""
-    
+    msg = ""  # حذف کامل هدر میدان، تاریخ و آب و هوا طبق درخواست شما
+
     for r in selected:
         try:
             res = analyze_horses([dict(x) for x in races[r]])
