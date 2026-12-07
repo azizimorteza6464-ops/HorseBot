@@ -928,7 +928,6 @@ async def fetch_races_for_chat(chat_id, c):
             except Exception as api_error:
                 print(f"API failed, using fallback: {api_error}")
 
-            # Scrape Racecards Table to get basic data (Targeted fallback for unopened days)
             try:
                 table_data = await fetch_racecard_table(pg)
                 if table_data:
@@ -1057,7 +1056,12 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
         await c.bot.send_message(chat_id, "⚠️ دور درخواستی در جدول فعلی وجود ندارد.\n" f"دورهای موجود: {', '.join('R'+str(x) for x in available)}")
         return
 
-    msg = ""  # حذف کامل هدر میدان، تاریخ و آب و هوا طبق درخواست شما
+    msg = ""
+    if RACE_DAY_INFO.get("city"):
+        full_date = format_full_date(RACE_DAY_INFO.get("date", ""))
+        msg += f"📍 <b>میدان:</b> {RACE_DAY_INFO['city']}\n"
+        msg += f"📅 <b>تاریخ:</b> {full_date}\n"
+        msg += "━━━━━━━━━━━━━━━━━━━━\n"
 
     for r in selected:
         try:
