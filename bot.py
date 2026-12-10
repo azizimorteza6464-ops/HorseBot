@@ -616,15 +616,25 @@ def analyze_horses(horses):
     has_form = _has_form_signal(horses)
     has_stats = _has_stats_signal(horses)
 
-    if has_form or has_stats:
-        base = power_probs([max(0.02, x) for x in raw_scores], power=1.65)
-    else:
-        base = [1.0 / len(horses)] * len(horses)
-
     market = _normalized_inverse_odds(horses, "pishbar_odd")
     survey = _normalized_percentages(horses, "survey_percent")
     has_market = market is not None and all(x is not None for x in market)
     has_survey = survey is not None and all(x is not None for x in survey)
+
+    # اگر هیچ سیگنالی وجود نداشت، تحلیل معتبر نیست
+    if not (has_form or has_stats or has_market or has_survey):
+        return {
+            "horses": [], "w": None, "p": None, "s": None,
+            "q": None, "q_candidates": [], "su": None, "qs": "N/A",
+            "conf": "⚠️ پایین",
+            "market_available": False, "survey_available": False,
+            "model_signal": False, "sources": {}
+        }
+
+    if has_form or has_stats:
+        base = power_probs([max(0.02, x) for x in raw_scores], power=1.65)
+    else:
+        base = [1.0 / len(horses)] * len(horses)
 
     if has_market and has_survey and (has_form or has_stats):
         final = [0.58 * market[i] + 0.14 * survey[i] + 0.28 * base[i] for i in range(len(horses))]
@@ -661,6 +671,17 @@ def analyze_horses(horses):
         h["place_ev"] = (independent_place / 100.0 * place_odd - 1.0) * 100 if place_odd and place_odd > 1 and (has_form or has_stats) else None
 
     ranked = sorted(horses, key=lambda x: x["model_prob"], reverse=True)
+    
+    # اگر همه احتمال‌ها تقریباً برابر باشند، رتبه‌بندی بر اساس شماره اسب انجام نمی‌شود
+    if len(ranked) > 1 and abs(ranked[0]["model_prob"] - ranked[-1]["model_prob"]) < 0.01:
+        return {
+            "horses": [], "w": None, "p": None, "s": None,
+            "q": None, "q_candidates": [], "su": None, "qs": "N/A",
+            "conf": "⚠️ پایین",
+            "market_available": has_market, "survey_available": has_survey,
+            "model_signal": has_form or has_stats, "sources": {}
+        }
+
     probs = [h["model_prob"] / 100.0 for h in ranked]
     q_candidates = []
     for i, j in itertools.combinations(range(len(ranked)), 2):
@@ -975,6 +996,16 @@ async def fetch_races_for_chat(chat_id, c):
             await browser.close()
 
 def format_round_result(round_no, res, detailed=False):
+    if not res.get("w"):
+        return (
+            f"\n🏁 <b>دور R{round_no}</b>\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"⚠️ <b>داده‌های کافی برای تحلیل این دور وجود ندارد.</b>\n"
+            f"ربات نمی‌تواند پیش‌بر، میان‌بر و پی‌بر را مشخص کند.\n"
+            f"لطفاً کمی بعد مجدداً تلاش کنید.\n"
+            f"━━━━━━━━━━━━━━\n"
+        )
+    
     w, p, s = res["w"], res["p"], res["s"]
     has_data = res.get("market_available") or res.get("survey_available") or res.get("model_signal")
     probs = [round(h["model_prob"], 1) for h in res["horses"]]
