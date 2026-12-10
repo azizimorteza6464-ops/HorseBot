@@ -709,6 +709,8 @@ def analyze_horses(horses):
     }
 
 async def save_to_history(res_dict, round_no):
+    if not res_dict or not res_dict.get("w"):
+        return
     raw = await get_github_var("BOT_HISTORY", "[]")
     try:
         history = json.loads(raw)
@@ -1098,7 +1100,7 @@ async def process_odds(chat_id, c, specific_round=None, all_rounds=False, bet_am
         try:
             res = analyze_horses([dict(x) for x in races[r]])
             msg += format_round_result(r, res, detailed=(specific_round is not None))
-            if specific_round is not None:
+            if specific_round is not None and res.get("w"):
                 await save_to_history(res, r)
         except Exception as e:
             msg += f"\n🏁 دور R{r}: ⚠️ تحلیل نشد ({clean_text(e)})\n"
@@ -1116,6 +1118,7 @@ async def process_quinellas(chat_id, c, variant_type):
     for r in sorted(races):
         try:
             res = analyze_horses(races[r])
+            if not res.get("w"): continue
             candidates = res["q_candidates"]
             if not candidates: continue
             chosen = candidates[0] if variant_type in ("q_safe", "q_value") else min([x for x in candidates if x["h1"]["model_prob"] < 35 or x["h2"]["model_prob"] < 35] or candidates[-1:], key=lambda x: x["prob"])
@@ -1143,6 +1146,9 @@ async def process_multileg(chat_id, c, leg_type, bet_amount=None):
     for r in selected:
         try:
             res = analyze_horses(races[r])
+            if not res.get("w"):
+                details.append(f"R{r}: داده کافی نیست")
+                continue
             h = res["w"]
             picks.append(f"R{r}: {h['num']}-{h['n']}")
             details.append(f"R{r}: {h['num']}-{html.escape(str(h['n']))} ({h['model_prob']:.1f}%)")
@@ -1162,6 +1168,7 @@ async def process_surprises(chat_id, c, mode, bet_amount=None):
     for r in sorted(races):
         try:
             res = analyze_horses(races[r])
+            if not res.get("w"): continue
             if mode == "sur_h":
                 candidates = [h for h in res["horses"][2:] if h["model_prob"] >= 3.0] or res["horses"][2:]
                 if not candidates: continue
@@ -1190,6 +1197,7 @@ async def process_value_bets(chat_id, c, bet_amount=None):
     for r in sorted(races):
         try:
             res = analyze_horses(races[r])
+            if not res.get("w"): continue
             candidates = []
             for h in res["horses"]:
                 if h.get("win_ev") is not None and h["win_ev"] >= 5: candidates.append(("برد", h, h["win_ev"], h.get("pishbar_odd")))
