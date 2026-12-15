@@ -369,13 +369,14 @@ async def make_browser_context(p):
     return browser, context
 
 async def extract_race_columns(pg):
+    # انتظار واقعی تا وقتی که کانتینر و دکمه‌های داخلش رندر شوند
     try:
         await pg.wait_for_selector(
             'main div.flex.items-start.user-select-none',
-            timeout=15000
+            timeout=25000
         )
     except Exception as e:
-        print("wait_for_selector race container failed:", repr(e))
+        print("[DEBUG] wait_for_selector race container failed:", repr(e))
 
     result = await pg.evaluate("""
     () => {
@@ -798,11 +799,17 @@ async def api_get_json(pg, path):
     url = API_BASE + path
     response = await pg.context.request.get(url, timeout=35000)
     if not response.ok:
-        raise RuntimeError(f"API {response.status}: {path}")
+        text = ""
+        try: text = (await response.text())[:200]
+        except Exception: pass
+        raise RuntimeError(f"API {response.status}: {path} | {text}")
     try:
         payload = await response.json()
     except Exception as exc:
-        raise RuntimeError(f"پاسخ JSON نامعتبر از {path}") from exc
+        text = ""
+        try: text = (await response.text())[:200]
+        except Exception: pass
+        raise RuntimeError(f"پاسخ JSON نامعتبر از {path} | {text}") from exc
     if isinstance(payload, dict) and payload.get("success") is False:
         raise RuntimeError(f"API پاسخ success=false داد: {path}")
     return payload
@@ -851,7 +858,6 @@ async def fetch_api_races(pg):
     if not days:
         raise RuntimeError("روز مسابقه از API دریافت نشد")
 
-    # انتخاب روز مسابقه: اولین روزی که featured است یا تاریخش >= امروز است و مسابقه دارد
     today = datetime.now().strftime("%Y-%m-%d")
     candidates = [d for d in days if d.get("races")]
     if not candidates:
@@ -897,15 +903,16 @@ async def fetch_api_races(pg):
         odds_map = _odds_by_runner(odds_payload) if not isinstance(odds_payload, Exception) else {}
         survey_map = _survey_by_runner(survey_payload) if not isinstance(survey_payload, Exception) else {}
         entries = []
-        for runner in race.get("race_horses", []) or []:
+        horses_list = race.get("race_horses") or race.get("horses") or race.get("runners") or race.get("entries") or []
+        for runner in horses_list:
             num = safe_int(runner.get("number"))
             if num is None:
                 continue
             runner_id = safe_int(runner.get("id"))
             horse_odds = odds_map.get(num) or odds_map.get(runner_id) or {}
             entries.append({
-                "num": num, "n": clean_text(runner.get("horse_name") or f"اسب {num}"),
-                "race_id": rid, "horse_id": safe_int(runner.get("id")),
+                "num": num, "n": clean_text(runner.get("horse_name") or runner.get("name") or f"اسب {num}"),
+                "race_id": rid, "horse_id": runner_id,
                 "external_id": clean_text(runner.get("external_id") or ""),
                 "scratched": bool(runner.get("scratched")), "not_finished": bool(runner.get("not_finished")),
                 "pishbar_odd": horse_odds.get("pishbar"), "miyanbar_odd": horse_odds.get("miyanbar"), "paybar_odd": horse_odds.get("paybar"),
@@ -970,14 +977,15 @@ async def fetch_races_for_chat(chat_id, c):
                 api_error_msg = str(api_error)
                 print(f"[DEBUG] API failed, using fallback: {api_error}")
 
-            # اگر API جواب داد و داده داشت، نیازی به DOM نیست
-            if not races:
-                try:
-                    table_data = await fetch_racecard_table(pg)
-                    print(f"[DEBUG] racecard table rounds: {list(table_data.keys())}")
-                    if table_data:
-                        for rno, horses in table_data.items():
-                            races.setdefault(rno, [])
+            # همیشه برای غنی‌سازی وزن/فرم از racecard table استفاده کن، حتی اگر API داده داد
+            try:
+                table_data = await fetch_racecard_table(pg)
+                print(f"[DEBUG] racecard table rounds: {list(table_data.keys())}")
+                if table_data:
+                    for rno, horses in table_data.items():
+                        if rno not in races or not races[rno]:
+                            races[rno] = horses
+                        else:
                             existing_by_num = {h['num']: h for h in races[rno]}
                             for th in horses:
                                 if th['num'] in existing_by_num:
@@ -985,11 +993,11 @@ async def fetch_races_for_chat(chat_id, c):
                                     existing_by_num[th['num']]['weight'] = th.get('weight') or existing_by_num[th['num']]['weight']
                                     existing_by_num[th['num']]['perf'] = th.get('perf') or existing_by_num[th['num']]['perf']
                                     existing_by_num[th['num']]['j'] = th.get('j') or existing_by_num[th['num']]['j']
-                                else:
-                                    races[rno].append(th)
-                except Exception as table_err:
-                    print("Racecard table enrichment skipped:", repr(table_err))
+            except Exception as table_err:
+                print("Racecard table enrichment skipped:", repr(table_err))
 
+            # اگر API هیچ داده‌ای نداد، DOM را امتحان کن
+            if not races:
                 try:
                     await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
                     await pg.wait_for_timeout(2000)
@@ -998,19 +1006,14 @@ async def fetch_races_for_chat(chat_id, c):
                     for rno, horses in dom_races.items():
                         if rno not in races or not races[rno]:
                             races[rno] = horses
-                        else:
-                            dom_by_num = {safe_int(h.get("num")): h for h in horses}
-                            for horse in races[rno]:
-                                extra = dom_by_num.get(safe_int(horse.get("num")), {})
-                                for field in ("weight", "ior", "perf", "j"):
-                                    value = extra.get(field)
-                                    if value not in (None, "", "ناموجود", "نامشخص") and horse.get(field) in (None, "", "ناموجود", "نامشخص"):
-                                        horse[field] = value
                 except Exception as dom_error:
                     print("DOM enrichment skipped:", repr(dom_error))
 
-            if not races and api_error_msg:
-                await c.bot.send_message(chat_id, f"⚠️ دریافت داده ناموفق بود.\nخطای API: <code>{html.escape(api_error_msg[:500])}</code>", parse_mode="HTML")
+            if not races:
+                if api_error_msg:
+                    await c.bot.send_message(chat_id, f"⚠️ داده‌ای دریافت نشد.\nخطای API: <code>{html.escape(api_error_msg[:500])}</code>\nمتن صفحه: <code>{html.escape(body[:300])}</code>", parse_mode="HTML")
+                else:
+                    await c.bot.send_message(chat_id, "⚠️ داده‌ای از API یا DOM دریافت نشد. لطفاً /debug را اجرا کنید تا گزارش کامل ارسال شود.", parse_mode="HTML")
                 return None
 
             return races
