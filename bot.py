@@ -369,7 +369,6 @@ async def make_browser_context(p):
     return browser, context
 
 async def extract_race_columns(pg):
-    # انتظار واقعی تا وقتی که کانتینر و دکمه‌های داخلش رندر شوند
     try:
         await pg.wait_for_selector(
             'main div.flex.items-start.user-select-none',
@@ -850,6 +849,7 @@ def _survey_by_runner(survey_payload):
     return result
 
 async def fetch_api_races(pg):
+    debug_info = {}
     days_payload = await api_get_json(pg, "/races/days?limit=50&offset=0&has_races=true")
     days = _api_data(days_payload).get("race_days", [])
     if not days:
@@ -859,9 +859,10 @@ async def fetch_api_races(pg):
         raise RuntimeError("روز مسابقه از API دریافت نشد")
 
     today = datetime.now().strftime("%Y-%m-%d")
-    candidates = [d for d in days if d.get("races")]
+    # همه روزهایی که مسابقه دارند یا featured هستند یا تاریخ >= امروز دارند
+    candidates = [d for d in days if d.get("races") or d.get("featured")]
     if not candidates:
-        candidates = [d for d in days if d.get("featured")] or days
+        candidates = days
 
     def day_key(d):
         date_s = str(d.get("date") or "")[:10]
@@ -869,21 +870,38 @@ async def fetch_api_races(pg):
         is_future = 1 if date_s >= today else 0
         return (is_featured, is_future, date_s)
 
-    day = sorted(candidates, key=day_key, reverse=True)[0]
-    
-    id_dict = day.get("id", {})
-    day_code = safe_int(id_dict.get("code")) if isinstance(id_dict, dict) else None
-    day_city = clean_text(id_dict.get("name")) if isinstance(id_dict, dict) else "نامشخص"
-    day_date = clean_text(day.get("date", ""))
-    
-    if day_code is None:
-        raise RuntimeError("شناسه روز مسابقه نامعتبر است")
+    # همه کاندیدها را به ترتیب اولویت امتحان کن تا اولین روزی که اسب دارد پیدا شود
+    ordered = sorted(candidates, key=day_key, reverse=True)
+    debug_info["days_total"] = len(days)
+    debug_info["candidates"] = len(ordered)
 
-    race_payload = await api_get_json(pg, f"/races/racecard?day_id={day_code}")
-    race_data = _api_data(race_payload)
-    api_races = race_data.get("races", [])
-    if not api_races:
-        raise RuntimeError("جدول مسابقات در API خالی است")
+    chosen_day = None
+    chosen_code = None
+    chosen_races = None
+    for day in ordered:
+        id_dict = day.get("id", {})
+        code = safe_int(id_dict.get("code")) if isinstance(id_dict, dict) else None
+        if code is None:
+            continue
+        try:
+            race_payload = await api_get_json(pg, f"/races/racecard?day_id={code}")
+            race_data = _api_data(race_payload)
+            api_races = race_data.get("races", [])
+            if api_races:
+                chosen_day = day
+                chosen_code = code
+                chosen_races = api_races
+                break
+        except Exception as e:
+            print(f"[DEBUG] racecard day {code} failed: {e}")
+            continue
+
+    if not chosen_day:
+        raise RuntimeError(f"هیچ روزی جدول مسابقه نداشت (days={debug_info.get('days_total',0)})")
+
+    id_dict = chosen_day.get("id", {})
+    day_city = clean_text(id_dict.get("name")) if isinstance(id_dict, dict) else "نامشخص"
+    day_date = clean_text(chosen_day.get("date", ""))
 
     global RACE_DAY_INFO
     RACE_DAY_INFO = {"city": day_city, "date": day_date}
@@ -921,7 +939,7 @@ async def fetch_api_races(pg):
             })
         return rno, entries
 
-    results = await asyncio.gather(*(enrich(r) for r in api_races))
+    results = await asyncio.gather(*(enrich(r) for r in chosen_races))
     for rno, entries in results:
         if rno is not None and entries:
             all_data[rno] = entries
@@ -977,7 +995,7 @@ async def fetch_races_for_chat(chat_id, c):
                 api_error_msg = str(api_error)
                 print(f"[DEBUG] API failed, using fallback: {api_error}")
 
-            # همیشه برای غنی‌سازی وزن/فرم از racecard table استفاده کن، حتی اگر API داده داد
+            # همیشه برای غنی‌سازی وزن/فرم از racecard table استفاده کن
             try:
                 table_data = await fetch_racecard_table(pg)
                 print(f"[DEBUG] racecard table rounds: {list(table_data.keys())}")
@@ -996,7 +1014,6 @@ async def fetch_races_for_chat(chat_id, c):
             except Exception as table_err:
                 print("Racecard table enrichment skipped:", repr(table_err))
 
-            # اگر API هیچ داده‌ای نداد، DOM را امتحان کن
             if not races:
                 try:
                     await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
@@ -1010,10 +1027,11 @@ async def fetch_races_for_chat(chat_id, c):
                     print("DOM enrichment skipped:", repr(dom_error))
 
             if not races:
+                msg = "⚠️ داده‌ای دریافت نشد."
                 if api_error_msg:
-                    await c.bot.send_message(chat_id, f"⚠️ داده‌ای دریافت نشد.\nخطای API: <code>{html.escape(api_error_msg[:500])}</code>\nمتن صفحه: <code>{html.escape(body[:300])}</code>", parse_mode="HTML")
-                else:
-                    await c.bot.send_message(chat_id, "⚠️ داده‌ای از API یا DOM دریافت نشد. لطفاً /debug را اجرا کنید تا گزارش کامل ارسال شود.", parse_mode="HTML")
+                    msg += f"\nخطای API: <code>{html.escape(api_error_msg[:400])}</code>"
+                msg += f"\nمتن صفحه: <code>{html.escape(body[:300])}</code>"
+                await c.bot.send_message(chat_id, msg, parse_mode="HTML")
                 return None
 
             return races
