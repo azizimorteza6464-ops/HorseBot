@@ -334,7 +334,7 @@ def get_confidence_level(horses, sources=None):
 # ======================== مرورگر و استخراج جدول ========================
 
 async def prepare_page(pg):
-    await pg.wait_for_timeout(2500)
+    await pg.wait_for_timeout(1200)
     try:
         await pg.keyboard.press("Escape")
     except Exception:
@@ -369,6 +369,15 @@ async def make_browser_context(p):
     return browser, context
 
 async def extract_race_columns(pg):
+    # منتظر ماندن تا کانتینر مسابقه رندر شود
+    try:
+        await pg.wait_for_selector(
+            'main div.flex.items-start.user-select-none',
+            timeout=15000
+        )
+    except Exception as e:
+        print("wait_for_selector race container failed:", repr(e))
+
     result = await pg.evaluate("""
     () => {
         const root = document.querySelector('main div.flex.items-start.user-select-none');
@@ -621,7 +630,6 @@ def analyze_horses(horses):
     has_market = market is not None and all(x is not None for x in market)
     has_survey = survey is not None and all(x is not None for x in survey)
 
-    # اگر هیچ سیگنالی وجود نداشت، تحلیل معتبر نیست
     if not (has_form or has_stats or has_market or has_survey):
         return {
             "horses": [], "w": None, "p": None, "s": None,
@@ -672,7 +680,6 @@ def analyze_horses(horses):
 
     ranked = sorted(horses, key=lambda x: x["model_prob"], reverse=True)
     
-    # اگر همه احتمال‌ها تقریباً برابر باشند، رتبه‌بندی بر اساس شماره اسب انجام نمی‌شود
     if len(ranked) > 1 and abs(ranked[0]["model_prob"] - ranked[-1]["model_prob"]) < 0.01:
         return {
             "horses": [], "w": None, "p": None, "s": None,
@@ -939,7 +946,7 @@ async def fetch_races_for_chat(chat_id, c):
                 await c.bot.send_message(chat_id, f"❌ اتصال به سایت پس از ۳ تلاش ناموفق بود.\nخطا: <code>{html.escape(str(last_error)[:500])}</code>", parse_mode="HTML")
                 return None
                 
-            await pg.wait_for_timeout(5000)
+            await pg.wait_for_timeout(3000)
             body = clean_text(await pg.locator("body").inner_text())
             if "ورود" in body[:500] or "login" in body[:500].lower():
                 await c.bot.send_message(chat_id, "⚠️ نشست ورود سایت منقضی شده است.")
@@ -948,11 +955,13 @@ async def fetch_races_for_chat(chat_id, c):
             races = {}
             try:
                 races = await fetch_api_races(pg)
+                print(f"[DEBUG] API races count: {len(races)}")
             except Exception as api_error:
-                print(f"API failed, using fallback: {api_error}")
+                print(f"[DEBUG] API failed, using fallback: {api_error}")
 
             try:
                 table_data = await fetch_racecard_table(pg)
+                print(f"[DEBUG] racecard table rounds: {list(table_data.keys())}")
                 if table_data:
                     for rno, horses in table_data.items():
                         if rno not in races:
@@ -971,8 +980,9 @@ async def fetch_races_for_chat(chat_id, c):
 
             try:
                 await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
-                await pg.wait_for_timeout(3000)
+                await pg.wait_for_timeout(2000)
                 dom_races = await get_all_races(pg)
+                print(f"[DEBUG] DOM races count: {len(dom_races)}")
                 for rno, horses in dom_races.items():
                     if rno not in races:
                         races[rno] = []
