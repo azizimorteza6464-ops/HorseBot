@@ -42,6 +42,8 @@ COOLDOWN = 60
 _last_call = {}
 AR_CACHE = {}
 SITE_WEATHER_CACHE = None
+CURRENT_RACE_DAY = ""
+CURRENT_TRACK = ""
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "17400"))
 
 RANK_POINTS = {"1": 10, "2": 6, "3": 3, "4": 1, "5": 0.5}
@@ -64,7 +66,7 @@ def clean_text(value):
 def safe_float(value):
     if value is None:
         return None
-    s = str(value).replace(",", ".")
+    s = normalize_digits(value).replace("٬", "").replace("٫", ".").replace(",", ".")
     m = re.search(r"\d+(?:\.\d+)?", s)
     try:
         return float(m.group()) if m else None
@@ -75,6 +77,34 @@ def safe_float(value):
 def safe_int(value):
     n = safe_float(value)
     return int(n) if n is not None else None
+
+
+PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def normalize_digits(value):
+    return str("" if value is None else value).translate(PERSIAN_DIGITS)
+
+
+def parse_form_ranks(value):
+    """Return the most-recent-first finishing positions from a list or text."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        raw = [safe_int(x) for x in value]
+    else:
+        text = normalize_digits(value).replace("−", "-").replace("–", "-")
+        raw = [safe_int(x) for x in re.findall(r"(?<![A-Za-z])\d+", text)]
+    return [x for x in raw if x is not None and 1 <= x <= 30][:10]
+
+
+def _mean(values, default=None):
+    vals = [float(x) for x in values if x is not None]
+    return sum(vals) / len(vals) if vals else default
+
+
+def _safe_name(value):
+    return clean_text(value).translate(str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک"}))
 
 
 def _split_safe(text, max_len=3900):
@@ -246,23 +276,58 @@ def extract_site_weather(body_text):
     return None
 
 
-def decayed_form(perf_str, decay=0.85):
-    if not perf_str:
+def decayed_form(perf_str, decay=0.82):
+    """0..1 recent-form score; rank 1 is best and recent races count more."""
+    ranks = parse_form_ranks(perf_str)
+    if not ranks:
         return 0.0
-    total = 0.0
-    for i, item in enumerate(str(perf_str).split("-")):
-        rank = item.strip()
-        if rank.isdigit():
-            total += RANK_POINTS.get(rank, 0) * (decay ** i)
-    return total
+    points = {1: 10, 2: 7, 3: 5, 4: 4, 5: 3, 6: 2, 7: 1.5, 8: 1, 9: 0.5}
+    weighted = sum(points.get(rank, 0) * (decay ** i) for i, rank in enumerate(ranks))
+    maximum = sum(10 * (decay ** i) for i in range(len(ranks)))
+    return weighted / maximum if maximum else 0.0
+
+
+def form_trend_label(value):
+    """Compare recent half with older half; lower finishing positions are better."""
+    ranks = parse_form_ranks(value)
+    if len(ranks) < 4:
+        return "داده کافی نیست"
+    split = max(2, len(ranks) // 2)
+    recent = _mean(ranks[:split])
+    older = _mean(ranks[split:])
+    if recent is None or older is None:
+        return "داده کافی نیست"
+    delta = recent - older
+    if delta <= -0.75:
+        return "رو به بهبود"
+    if delta >= 0.75:
+        return "رو به افت"
+    return "نسبتاً باثبات"
 
 
 def jockey_score(name):
+    """Manual legacy tier is only a weak fallback; unknown riders get no credit."""
     name = clean_text(name)
+    if name in ("", "نامشخص", "ناموجود", "None"):
+        return 0
     for tier, names in JOCKEY_TIERS.items():
         if any(x in name for x in names):
             return JOCKEY_POINTS[tier]
     return 0
+
+
+def get_confidence_level(horses):
+    if not horses:
+        return "⚠️ پایین"
+    coverage = _mean([h.get("data_coverage", 0) for h in horses], 0) or 0
+    top = horses[0]
+    second = horses[1] if len(horses) > 1 else top
+    gap = top.get("model_prob", 0) - second.get("model_prob", 0)
+    if coverage >= 0.75 and gap >= 8:
+        return "🔥 بالا"
+    if coverage >= 0.45 and gap >= 4:
+        return "⚖️ متوسط"
+    return "⚠️ پایین"
 
 
 def power_probs(scores, power=1.8):
@@ -312,25 +377,6 @@ def place_probability(probs, index, places=3):
                 if den > 1e-9:
                     result += pj * pk / max(1e-9, 1 - pj) * p / den
     return min(1.0, result)
-
-
-def get_confidence_level(horses):
-    if not horses:
-        return "⚠️ پایین"
-    top = horses[0]
-    second = horses[1] if len(horses) > 1 else top
-    gap = top["model_prob"] - second["model_prob"]
-    data_count = sum(
-        1 for h in horses
-        if h.get("perf") and h["perf"] != "ناموجود"
-    )
-    if data_count == 0:
-        return "⚠️ پایین"
-    if gap >= 12 and data_count >= max(2, len(horses) // 2):
-        return "🔥 بالا"
-    if gap >= 5:
-        return "⚖️ متوسط"
-    return "⚠️ پایین"
 
 
 # ======================== مرورگر و استخراج جدول ========================
@@ -490,57 +536,234 @@ async def get_all_races(pg):
     return all_data
 
 
+def _balanced_json_array(text, start):
+    """Find one balanced JSON array beginning at start, respecting quoted strings."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+    return None
+
+
+def _balanced_json_object(text, start):
+    """Find one balanced JSON object, respecting escaped quotes."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+    return None
+
+
+def _horse_row_from_entry(entry, race=None, week=None):
+    h = entry.get("horse") or {}
+    if not isinstance(h, dict):
+        h = {}
+    horse_id = clean_text(h.get("id") or "")
+    name = clean_text(h.get("name") or entry.get("horse_name") or "")
+    if not horse_id and not name:
+        return None
+    ranks = parse_form_ranks(h.get("lastRanks"))
+    owner_obj = h.get("owner") if isinstance(h.get("owner"), dict) else {}
+    coach_obj = entry.get("coach") if isinstance(entry.get("coach"), dict) else {}
+    rider_obj = entry.get("rider")
+    rider = (rider_obj.get("name") or rider_obj.get("fullName")) if isinstance(rider_obj, dict) else (rider_obj if isinstance(rider_obj, str) else None)
+    last_date = h.get("lastRaceDate")
+    days_since = None
+    if last_date:
+        try:
+            days_since = max(0, (datetime.now().date() - datetime.fromisoformat(str(last_date).replace("Z", "+00:00")).date()).days)
+        except Exception:
+            pass
+    race = race or {}
+    week = week or {}
+    extra = race.get("extra") if isinstance(race.get("extra"), dict) else {}
+    plan = race.get("plan") if isinstance(race.get("plan"), dict) else {}
+    condition = plan.get("condition") if isinstance(plan.get("condition"), dict) else {}
+    prizes = race.get("prize") if isinstance(race.get("prize"), dict) else {}
+    prize_rows = prizes.get("prizes") if isinstance(prizes.get("prizes"), list) else []
+    prize_by_rank = {safe_int(x.get("rank")): safe_float(x.get("prize")) for x in prize_rows if isinstance(x, dict)}
+    start_at = extra.get("start")
+    start_text = ""
+    if start_at:
+        try:
+            start_text = datetime.fromisoformat(str(start_at).replace("Z", "+00:00")).strftime("%H:%M")
+        except Exception:
+            start_text = clean_text(start_at)
+    return {
+        "horse_id": horse_id or None,
+        "entry_id": entry.get("id"),
+        "name": name,
+        "number": safe_int(entry.get("number")),
+        "weight": safe_float(entry.get("weight")),
+        "ior": safe_float(entry.get("entranceRating")),
+        "perf": "-".join(str(x) for x in ranks) if ranks else None,
+        "last_ranks": ranks,
+        "last_race_date": last_date,
+        "days_since_last": days_since,
+        "p1": safe_int(h.get("p1")),
+        "p2": safe_int(h.get("p2")),
+        "p3": safe_int(h.get("p3")),
+        "starts": safe_int(h.get("starts")),
+        "owner": clean_text(entry.get("owner") or owner_obj.get("name")),
+        "coach": clean_text(coach_obj.get("name") or entry.get("coach_name")),
+        "jockey": clean_text(rider),
+        "father": clean_text((h.get("father") or {}).get("name") if isinstance(h.get("father"), dict) else ""),
+        "mother": clean_text((h.get("mother") or {}).get("name") if isinstance(h.get("mother"), dict) else ""),
+        "sex": clean_text(h.get("sex")),
+        "birthdate": h.get("birthdate"),
+        "race_round": safe_int(race.get("round")),
+        "race_class": clean_text(race.get("name")),
+        "race_plan": clean_text(plan.get("name")),
+        "race_condition": clean_text(condition.get("name")),
+        "race_distance": safe_int(plan.get("distance")),
+        "race_start": start_text,
+        "race_temperature": safe_float(extra.get("temperature")),
+        "race_wcode": extra.get("wcode"),
+        "race_week": clean_text(week.get("name")),
+        "race_date": week.get("date"),
+        "race_blood": clean_text(plan.get("blood")),
+        "race_age_class": clean_text(plan.get("age")),
+        "race_prize_1": prize_by_rank.get(1),
+        "race_prize_2": prize_by_rank.get(2),
+        "race_prize_3": prize_by_rank.get(3),
+        "source": "racecards_weekinfo",
+    }
+
+
+def _extract_racecard_flight_rows(page_html):
+    """Extract structured current-meeting data from the site's Next.js payload."""
+    rows = []
+    seen = set()
+    pattern = r'self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)'
+    global CURRENT_RACE_DAY
+    for match in re.finditer(pattern, page_html):
+        try:
+            flight_text = json.loads(match.group(1))
+        except Exception:
+            continue
+        # Preferred source: the complete week object holds every round and all runners.
+        week_marker = re.search(r'"_weekInfo"\s*:\s*\{', flight_text)
+        if week_marker:
+            raw_week = _balanced_json_object(flight_text, week_marker.end() - 1)
+            if raw_week:
+                try:
+                    week = json.loads(raw_week)
+                except Exception:
+                    week = {}
+                if isinstance(week, dict):
+                    CURRENT_RACE_DAY = clean_text(week.get("name") or CURRENT_RACE_DAY)
+                    for race in week.get("races", []) or []:
+                        if not isinstance(race, dict):
+                            continue
+                        for entry in race.get("raceHorses", []) or []:
+                            if not isinstance(entry, dict):
+                                continue
+                            row = _horse_row_from_entry(entry, race, week)
+                            if not row:
+                                continue
+                            identity = row.get("horse_id") or normalize_horse_name(row.get("name"))
+                            if identity not in seen:
+                                seen.add(identity)
+                                rows.append(row)
+                    if rows:
+                        return rows
+        # Fallback to separately embedded raceHorses arrays if the week object changes.
+        for marker in re.finditer(r'"raceHorses"\s*:\s*\[', flight_text):
+            raw_array = _balanced_json_array(flight_text, marker.end() - 1)
+            if not raw_array:
+                continue
+            try:
+                entries = json.loads(raw_array)
+            except Exception:
+                continue
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                row = _horse_row_from_entry(entry)
+                if not row:
+                    continue
+                identity = row.get("horse_id") or normalize_horse_name(row.get("name"))
+                if identity not in seen:
+                    seen.add(identity)
+                    rows.append(row)
+    return rows
+
+
 async def fetch_racecard_performance(pg):
-    """Scrape publicly rendered racecard performance: form, weight, IOR, coach and recent-race interval."""
+    """Fetch all-round form, career statistics and race metadata from racecards page."""
     url = "https://asbdavani.app/racecards"
     try:
         await pg.goto(url, timeout=90000, wait_until="domcontentloaded")
-        await pg.wait_for_timeout(3500)
-        rows = await pg.evaluate("""() => {
+        await pg.wait_for_timeout(2500)
+        page_html = await pg.content()
+        rows = _extract_racecard_flight_rows(page_html)
+        if rows:
+            return rows
+        # Conservative visible-DOM fallback. It intentionally does not invent a rider.
+        return await pg.evaluate("""() => {
           const clean = s => (s || '').replace(/\\u200c/g,' ').replace(/\\s+/g,' ').trim();
-          const num = s => {
-            s = String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
-            const m = s.match(/\\d+(?:[.,]\\d+)?/); return m ? Number(m[0].replace(',','.')) : null;
-          };
+          const norm = s => String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+          const num = s => { const m = norm(s).match(/\\d+(?:[.,]\\d+)?/); return m ? Number(m[0].replace(',','.')) : null; };
           return Array.from(document.querySelectorAll('.race-card-item')).map(card => {
-            const a = card.querySelector('a.race-card-horse-name');
-            if (!a) return null;
+            const a = card.querySelector('a.race-card-horse-name'); if (!a) return null;
             const href = a.getAttribute('href') || '';
             const idm = href.match(/\\/performance\\/horses\\/([^/?#]+)/);
-            const imgAlt = card.querySelector('.race-card-horse img')?.getAttribute('alt') || '';
-            const nm = imgAlt.match(/([0-9۰-۹]+)\\s*$/);
-            const number = nm ? num(nm[1]) : null;
             const rating = card.querySelector('.race-card-rating');
             const spans = rating ? Array.from(rating.querySelectorAll(':scope > span')) : [];
             const weightEl = spans.find(x => /kg/i.test(x.innerText || ''));
-            const weight = weightEl ? num(weightEl.innerText) : null;
-            const iorEl = rating?.querySelector('.ior');
-            const ior = iorEl ? num(iorEl.innerText) : null;
             const perf = card.querySelector('.race-card-performance');
             const perfSpans = perf ? Array.from(perf.querySelectorAll(':scope > span')).map(x => clean(x.innerText)) : [];
-            const ranks = (perfSpans[1] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[^0-9-]/g,'');
-            const stat = (perfSpans[2] || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+            const ranks = norm(perfSpans[1] || '').replace(/[^0-9-]/g,'');
+            const stat = norm(perfSpans[2] || '');
             const statm = stat.match(/(\\d+)\\s*[-–]\\s*(\\d+)\\s*[-–]\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
-            const jockeyBox = card.querySelector('.race-card-jockey');
+            const ownerCoach = card.querySelector('.race-card-jockey');
             const coachEl = card.querySelector('a.race-card-coach');
-            const owner = jockeyBox ? clean(Array.from(jockeyBox.children).find(x => !x.matches('a'))?.innerText) : '';
-            const riderEl = card.querySelector('.race-card-rider, .race-card-jockey a.race-card-jockey, [class*="race-card-jockey"] [class*="rider"]');
-            const rider = riderEl ? clean(riderEl.innerText) : '';
-            const coach = coachEl ? clean(coachEl.innerText) : '';
-            const days = num(perfSpans[0]);
-            return {
-              horse_id: idm ? idm[1] : null,
-              name: clean(a.innerText), number, weight, ior,
-              perf: ranks || null, days_since_last: days,
-              p1: statm ? Number(statm[1]) : null,
-              p2: statm ? Number(statm[2]) : null,
-              p3: statm ? Number(statm[3]) : null,
-              starts: statm ? Number(statm[4]) : null,
-              owner, coach, jockey: rider || null
-            };
+            const owner = ownerCoach ? clean(Array.from(ownerCoach.children).find(x => !x.matches('a'))?.innerText) : '';
+            const riderEl = card.querySelector('.race-card-rider, [class*="rider"]');
+            return {horse_id:idm?idm[1]:null,name:clean(a.innerText),weight:weightEl?num(weightEl.innerText):null,
+              ior:num(rating?.querySelector('.ior')?.innerText),perf:ranks||null,
+              last_ranks:ranks?ranks.split('-').map(Number):[],days_since_last:num(perfSpans[0]),
+              p1:statm?Number(statm[1]):null,p2:statm?Number(statm[2]):null,p3:statm?Number(statm[3]):null,
+              starts:statm?Number(statm[4]):null,owner,coach:coachEl?clean(coachEl.innerText):'',
+              jockey:riderEl?clean(riderEl.innerText):'',source:'racecards_dom'};
           }).filter(Boolean);
         }""")
-        return rows or []
     except Exception as e:
         print("racecard performance scrape failed:", repr(e))
         return []
@@ -558,127 +781,179 @@ def _normalized_inverse_odds(horses, field="pishbar_odd"):
 
 
 def _normalized_percentages(horses, field="survey_percent"):
-    """Normalize available positive survey values without discarding partial data."""
     vals = [safe_float(h.get(field)) for h in horses]
-    valid = [x if x is not None and x > 0 else 0.0 for x in vals]
-    total = sum(valid)
-    if total <= 0 or sum(x > 0 for x in valid) < 2:
+    known = [x for x in vals if x is not None and x >= 0]
+    total = sum(known)
+    if total <= 0 or sum(x > 0 for x in known) < 2:
         return [None] * len(horses)
-    return [x / total if x > 0 else None for x in valid]
+    return [x / total if x is not None else None for x in vals]
+
+
+def _normalized_amounts(horses, field):
+    vals = [safe_float(h.get(field)) for h in horses]
+    known = [x for x in vals if x is not None and x >= 0]
+    total = sum(known)
+    if total <= 0 or sum(x > 0 for x in known) < 2:
+        return [None] * len(horses)
+    # Explicit zero is a genuine observed zero allocation, not missing data.
+    return [x / total if x is not None else None for x in vals]
+
+
+def _relative_component(values):
+    """Scale known component scores to 0..1 while leaving missing entries as None."""
+    present = [float(x) for x in values if x is not None]
+    if not present:
+        return [None] * len(values)
+    low, high = min(present), max(present)
+    if high - low < 1e-9:
+        return [0.5 if x is not None else None for x in values]
+    return [((float(x) - low) / (high - low)) if x is not None else None for x in values]
+
+
+def _career_score(horse):
+    starts = safe_int(horse.get("starts"))
+    p1, p2, p3 = (safe_int(horse.get(k)) for k in ("p1", "p2", "p3"))
+    if not starts or starts <= 0 or any(x is None or x < 0 for x in (p1, p2, p3)):
+        return None
+    if p1 + p2 + p3 > starts:
+        return None
+    win_rate = p1 / starts
+    podium_rate = (p1 + p2 + p3) / starts
+    return min(1.0, 0.60 * win_rate + 0.40 * podium_rate)
+
+
+def _recency_score(horse):
+    days = safe_int(horse.get("days_since_last"))
+    if days is None:
+        return None
+    if days <= 45: return 1.0
+    if days <= 90: return 0.8
+    if days <= 180: return 0.6
+    if days <= 365: return 0.4
+    return 0.2
 
 
 def _has_form_signal(horses):
-    for h in horses:
-        perf = str(h.get("perf") or "").strip()
-        if perf and perf != "ناموجود" and re.search(r"(?:^|-)\s*[1-5](?:\s*-|$)", perf):
-            return True
-        if clean_text(h.get("j", "")) not in ("", "نامشخص", "ناموجود") and jockey_score(h.get("j", "")) > 0:
-            return True
-    return False
+    return any(parse_form_ranks(h.get("perf") or h.get("last_ranks")) for h in horses) or any(_career_score(h) is not None for h in horses)
 
 
 def analyze_horses(horses):
-    if len(horses) < 2:
-        raise ValueError("برای تحلیل حداقل دو اسب لازم است.")
-
-    # Remove scratched horses from probability calculation; retain active entries only.
+    """Evidence-weighted race ranking. Output shares are model estimates, not calibrated win probabilities."""
+    if not horses:
+        raise ValueError("فهرست اسب‌های دور خالی است.")
     horses = [dict(h) for h in horses if not h.get("scratched")]
     if len(horses) < 2:
-        raise ValueError("کمتر از دو اسب فعال در این دور وجود دارد.")
+        raise ValueError("برای تحلیل حداقل دو اسب فعال لازم است.")
 
-    forms = [decayed_form(h.get("perf")) for h in horses]
-    max_form = max(forms) if forms and max(forms) > 0 else 1.0
-    raw_scores = []
-    for i, h in enumerate(horses):
-        form = forms[i] / max_form
-        jockey = jockey_score(h.get("j", "")) / 10.0
-        # Weight alone is not treated as a performance advantage without a race-specific baseline.
-        score = 0.72 * form + 0.18 * jockey + 0.10
-        raw_scores.append(max(0.03, score))
+    # Recent form, career performance and freshness.
+    form_raw = [
+        decayed_form(h.get("last_ranks") or h.get("perf"))
+        if parse_form_ranks(h.get("last_ranks") or h.get("perf")) else None
+        for h in horses
+    ]
+    career_raw = [_career_score(h) for h in horses]
+    recency_raw = [_recency_score(h) for h in horses]
+    jockey_raw = [jockey_score(h.get("j")) / 10.0 if clean_text(h.get("j")) not in ("", "نامشخص", "ناموجود") else None for h in horses]
 
-    model = power_probs(raw_scores, power=1.8)
-    model_signal = _has_form_signal(horses)
+    # Market and public participation signals.
     market = _normalized_inverse_odds(horses, "pishbar_odd")
     survey = _normalized_percentages(horses, "survey_percent")
-    market_count = sum(x is not None for x in market)
-    survey_count = sum(x is not None for x in survey)
-    has_full_market = market_count == len(horses)
-    has_full_survey = survey_count == len(horses)
-    has_market_signal = market_count >= 2
-    has_survey_signal = survey_count >= 2
+    dorei = _normalized_amounts(horses, "dorei_amount")
 
-    # Do not reject an entire race just because one or more runners have no odds
-    # or survey entry. Use every observed source, then give runners with no
-    # individual observation a neutral race-average score instead of zero.
-    if not (has_market_signal or has_survey_signal or model_signal):
-        raise ValueError(
-            "داده کافی نیست: برای هیچ‌یک از منابع، حداقل دو ضریب معتبر، "
-            "دو درصد مشارکت یا سابقه فرم/چابکسوار قابل اتکا دریافت نشد."
-        )
+    # Components have fixed maximum influence; unavailable components are omitted and
+    # the remaining weights are re-normalized. Missing individual horse values receive
+    # the observed field average, not zero.
+    components = [
+        ("form", 0.38, _relative_component(form_raw)),
+        ("career", 0.17, _relative_component(career_raw)),
+        ("market", 0.22, _relative_component(market)),
+        ("survey", 0.10, _relative_component(survey)),
+        ("dorei", 0.07, _relative_component(dorei)),
+        ("recency", 0.04, _relative_component(recency_raw)),
+        ("jockey", 0.02, _relative_component(jockey_raw)),
+    ]
+    active = [(name, weight, vals) for name, weight, vals in components if sum(x is not None for x in vals) >= 2]
+    primary_signals = (
+        sum(x is not None for x in _relative_component(form_raw)) >= 2
+        or sum(x is not None for x in _relative_component(career_raw)) >= 2
+        or sum(x is not None for x in _relative_component(market)) >= 2
+        or sum(x is not None for x in _relative_component(survey)) >= 2
+    )
+    if not active or not primary_signals:
+        raise ValueError("داده کافی نیست: فرم/کارنامه، ضرایب یا مشارکت باید برای دست‌کم دو اسب داده معتبر داشته باشند؛ داده دوره‌ای به‌تنهایی برای پیش‌بینی کافی نیست.")
+    weight_total = sum(weight for _, weight, _ in active)
 
-    blended = []
-    for i in range(len(horses)):
-        parts = []
-        if market[i] is not None:
-            parts.append((0.72, market[i]))
-        if survey[i] is not None:
-            parts.append((0.13, survey[i]))
-        if model_signal:
-            parts.append((0.15, model[i]))
-        if parts:
-            weight_sum = sum(w for w, _ in parts)
-            blended.append(sum(w * value for w, value in parts) / weight_sum)
-        else:
-            blended.append(None)
+    raw_scores = []
+    for i, horse in enumerate(horses):
+        weighted = 0.0
+        coverage_count = 0
+        for name, weight, vals in active:
+            available = [x for x in vals if x is not None]
+            neutral = _mean(available, 0.5)
+            value = vals[i] if vals[i] is not None else neutral
+            weighted += (weight / weight_total) * value
+            if vals[i] is not None:
+                coverage_count += 1
+        horse["form_score"] = form_raw[i] * 100 if form_raw[i] is not None else None
+        horse["career_score"] = career_raw[i] * 100 if career_raw[i] is not None else None
+        horse["market_prob"] = market[i] * 100 if market[i] is not None else None
+        horse["survey_prob"] = survey[i] * 100 if survey[i] is not None else None
+        horse["dorei_share"] = dorei[i] * 100 if dorei[i] is not None else None
+        horse["data_coverage"] = coverage_count / max(1, len(active))
+        raw_scores.append(max(0.02, weighted))
 
-    observed_scores = [x for x in blended if x is not None]
-    neutral_score = (sum(observed_scores) / len(observed_scores)) if observed_scores else 1.0
-    final = [x if x is not None else neutral_score for x in blended]
-    total = sum(final) or 1.0
-    final = [x / total for x in final]
-
-    for i, h in enumerate(horses):
-        h["market_prob"] = market[i] * 100 if market[i] is not None else None
-        h["survey_prob"] = survey[i] * 100 if survey[i] is not None else None
-        h["model_prob"] = final[i] * 100
-        h["edge"] = (
-            h["model_prob"] - h["market_prob"]
-            if h["market_prob"] is not None else None
-        )
-        h["place_prob"] = place_probability(final, i, 3) * 100
-        h["place_fair_odd"] = round(100 / h["place_prob"], 2) if h["place_prob"] > 0 else None
+    # Relative scores are converted to shares for ranking. They are not calibrated by historical back-testing.
+    final = power_probs(raw_scores, power=1.45)
+    for i, horse in enumerate(horses):
+        horse["model_prob"] = final[i] * 100
+        horse["edge"] = (horse["model_prob"] - horse["market_prob"]) if horse["market_prob"] is not None else None
+        horse["place_prob"] = place_probability(final, i, 3) * 100
+        horse["place_fair_odd"] = round(100 / horse["place_prob"], 2) if horse["place_prob"] > 0 else None
+        horse["form_ranks"] = parse_form_ranks(horse.get("last_ranks") or horse.get("perf"))
+        horse["form_trend"] = form_trend_label(horse.get("last_ranks") or horse.get("perf"))
+        starts = safe_int(horse.get("starts")) or 0
+        p1, p2, p3 = (safe_int(horse.get(k)) or 0 for k in ("p1", "p2", "p3"))
+        horse["win_rate"] = (p1 / starts * 100) if starts > 0 else None
+        horse["podium_rate"] = ((p1 + p2 + p3) / starts * 100) if starts > 0 else None
 
     ranked = sorted(horses, key=lambda x: x["model_prob"], reverse=True)
     probs = [h["model_prob"] / 100 for h in ranked]
+    quinella_odds = horses[0].get("quinella_odds") or {}
     q_candidates = []
     for i, j in itertools.combinations(range(len(ranked)), 2):
         qp = quinella_prob(probs, i, j)
+        pair = tuple(sorted((safe_int(ranked[i].get("num")) or 0, safe_int(ranked[j].get("num")) or 0)))
+        offered = safe_float(quinella_odds.get(f"{pair[0]}||{pair[1]}"))
         q_candidates.append({
-            "h1": ranked[i], "h2": ranked[j],
-            "prob": qp * 100,
+            "h1": ranked[i], "h2": ranked[j], "prob": qp * 100,
             "fair_odd": round(1 / qp, 2) if qp > 0 else None,
+            "market_odd": offered,
+            "value_ratio": (qp * offered) if offered is not None else None,
         })
     q_candidates.sort(key=lambda x: x["prob"], reverse=True)
     longshots = [h for h in ranked[2:] if h["model_prob"] >= 5]
     if not longshots:
         longshots = ranked[2:] or ranked[-1:]
 
+    market_count = sum(x is not None for x in market)
+    survey_count = sum(x is not None for x in survey)
+    dorei_count = sum(x is not None for x in dorei)
+    form_count = sum(bool(parse_form_ranks(h.get("last_ranks") or h.get("perf"))) for h in horses)
+    career_count = sum(_career_score(h) is not None for h in horses)
     return {
-        "horses": ranked,
-        "w": ranked[0], "p": ranked[1],
+        "horses": ranked, "w": ranked[0], "p": ranked[1],
         "s": ranked[2] if len(ranked) > 2 else ranked[1],
         "q": q_candidates[0] if q_candidates else None,
-        "q_candidates": q_candidates,
-        "su": longshots[0],
-        "qs": (f"{longshots[0]['num']}-{longshots[0]['n']} + {longshots[1]['num']}-{longshots[1]['n']}"
-               if len(longshots) > 1 else "N/A"),
+        "q_candidates": q_candidates, "su": longshots[0],
+        "qs": (f"{longshots[0]['num']}-{longshots[0]['n']} + {longshots[1]['num']}-{longshots[1]['n']}" if len(longshots) > 1 else "N/A"),
         "conf": get_confidence_level(ranked),
-        "market_available": has_full_market,
-        "survey_available": has_full_survey,
-        "market_count": market_count,
-        "survey_count": survey_count,
-        "runner_count": len(horses),
-        "model_signal": model_signal,
+        "market_available": market_count >= len(horses),
+        "survey_available": survey_count >= len(horses),
+        "market_count": market_count, "survey_count": survey_count,
+        "dorei_count": dorei_count, "form_count": form_count,
+        "career_count": career_count, "runner_count": len(horses),
+        "model_signal": form_count > 0 or career_count > 0,
+        "components": [name for name, _, _ in active],
     }
 
 
@@ -824,12 +1099,13 @@ async def cmd_admin_panel(chat_id, c):
     )
 
 
+
 # ======================== اجرای تحلیل‌ها ========================
 
 async def api_get_json(pg, path):
-    """GET the site's documented-by-observation JSON API using the browser context cookies."""
+    """GET observed site API endpoints using the authenticated browser context."""
     url = API_BASE + path
-    response = await pg.context.request.get(url, timeout=35000)
+    response = await pg.context.request.get(url, timeout=45000)
     if not response.ok:
         raise RuntimeError(f"API {response.status}: {path}")
     try:
@@ -848,24 +1124,23 @@ def _api_data(payload):
 def _id_key(value):
     if value is None:
         return None
-    value = clean_text(value)
+    value = clean_text(normalize_digits(value))
     return value if value else None
 
 
 def normalize_horse_name(value):
-    """Normalize common Arabic/Persian character variants for horse-name joins."""
-    value = clean_text(value).lower().translate(str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک"}))
+    value = _safe_name(value).lower()
     return re.sub(r"[\s\-‐‑–—_،,؛;:.()\[\]{}]+", "", value)
 
 
 def _odds_by_runner(odds_payload):
-    """Index pool odds by every runner identifier exposed in the response."""
+    """Index all observed win/place pool prices by API runner identifier."""
     data = _api_data(odds_payload)
     odds = data.get("odds", data) if isinstance(data, dict) else {}
     result = {}
     if not isinstance(odds, dict):
         return result
-    id_fields = ("runnerId", "runner_id", "horseId", "horse_id", "horseNumber", "horse_num", "number", "id")
+    id_fields = ("runnerId", "runner_id", "horseNumber", "horse_num", "number", "horseId", "horse_id")
     for market_name in ("pishbar", "miyanbar", "paybar"):
         market = odds.get(market_name) or {}
         if not isinstance(market, dict):
@@ -873,7 +1148,7 @@ def _odds_by_runner(odds_payload):
         for key, item in market.items():
             if not isinstance(item, dict):
                 continue
-            odd = safe_float(item.get("odd") or item.get("value"))
+            odd = safe_float(item.get("odd") if item.get("odd") is not None else item.get("value"))
             if odd is None or odd <= 1:
                 continue
             identifiers = {_id_key(key)}
@@ -885,11 +1160,10 @@ def _odds_by_runner(odds_payload):
 
 
 def _odds_for_runner(odds_map, runner):
-    """Match odds by API runner/horse ID first, then by race number."""
+    # In the observed API runnerId is the saddlecloth number (1..N), so match it first.
     identifiers = (
-        runner.get("id"), runner.get("runner_id"), runner.get("runnerId"),
-        runner.get("horse_id"), runner.get("external_id"),
-        runner.get("number"), runner.get("horse_num"),
+        runner.get("number"), runner.get("horse_num"), runner.get("runnerId"),
+        runner.get("runner_id"), runner.get("external_id"), runner.get("id"),
     )
     found = {}
     for identifier in identifiers:
@@ -900,6 +1174,24 @@ def _odds_for_runner(odds_map, runner):
     return found
 
 
+def _quinella_by_pair(odds_payload):
+    data = _api_data(odds_payload)
+    odds = data.get("odds", data) if isinstance(data, dict) else {}
+    pairs = odds.get("quinella", {}) if isinstance(odds, dict) else {}
+    result = {}
+    if not isinstance(pairs, dict):
+        return result
+    for key, item in pairs.items():
+        if not isinstance(item, dict):
+            continue
+        nums = re.findall(r"\d+", normalize_digits(key))
+        odd = safe_float(item.get("odd") if item.get("odd") is not None else item.get("value"))
+        if len(nums) >= 2 and odd is not None and odd > 1:
+            a, b = sorted((int(nums[0]), int(nums[1])))
+            result[f"{a}||{b}"] = odd
+    return result
+
+
 def _survey_by_runner(survey_payload):
     data = _api_data(survey_payload)
     result = {}
@@ -908,11 +1200,14 @@ def _survey_by_runner(survey_payload):
         statistics = list(statistics.values())
     if not isinstance(statistics, list):
         return result
-    id_fields = ("horse_num", "number", "runnerId", "runner_id", "horse_id", "horseId", "id")
+    id_fields = ("horse_num", "number", "runnerId", "runner_id")
     for item in statistics:
         if not isinstance(item, dict):
             continue
-        percent = safe_float(item.get("percent") or item.get("percentage"))
+        raw_percent = item.get("percent")
+        if raw_percent is None:
+            raw_percent = item.get("percentage")
+        percent = safe_float(raw_percent)
         if percent is None or percent < 0:
             continue
         for field in id_fields:
@@ -923,19 +1218,46 @@ def _survey_by_runner(survey_payload):
 
 
 def _survey_for_runner(survey_map, runner):
-    identifiers = (
-        runner.get("number"), runner.get("horse_num"), runner.get("id"),
-        runner.get("runner_id"), runner.get("horse_id"), runner.get("external_id"),
-    )
-    for identifier in identifiers:
+    for identifier in (runner.get("number"), runner.get("horse_num"), runner.get("runnerId"), runner.get("runner_id")):
         key = _id_key(identifier)
         if key and key in survey_map:
             return survey_map[key]
     return None
 
 
+def _dorei_by_runner(dorei_payload, race_id=None):
+    """Aggregate the observed DOREI horse allocations per runner as a separate demand signal."""
+    data = _api_data(dorei_payload)
+    records = data.get("doreis", []) if isinstance(data, dict) else []
+    totals = {}
+    if not isinstance(records, list):
+        return totals
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        pool = record.get("pool") if isinstance(record.get("pool"), dict) else {}
+        record_race_id = safe_int(pool.get("race_id"))
+        if race_id is not None and record_race_id not in (None, race_id):
+            continue
+        if record.get("status") not in (None, "OPEN") or pool.get("status") not in (None, "OPEN"):
+            continue
+        for horse in record.get("horses", []) or []:
+            num = safe_int(horse.get("horse_number"))
+            if num is None:
+                continue
+            amount = safe_float(horse.get("price")) or 0.0
+            item = totals.setdefault(num, {"amount": 0.0, "entries": 0, "sold": 0, "available": 0})
+            item["amount"] += max(0.0, amount)
+            if amount > 0:
+                item["entries"] += 1
+            status = str(horse.get("status") or "").upper()
+            if status == "SOLD": item["sold"] += 1
+            elif status == "AVAILABLE": item["available"] += 1
+    return totals
+
+
 async def fetch_api_races(pg):
-    """Fetch current racecard, actual pool odds and survey percentages from API."""
+    """Fetch the active date, all rounds, live odds, survey and observed DOREI data."""
     days_payload = await api_get_json(pg, "/races/days?limit=50&offset=0&has_races=true")
     days = _api_data(days_payload).get("race_days", [])
     if not days:
@@ -944,7 +1266,6 @@ async def fetch_api_races(pg):
     if not days:
         raise RuntimeError("روز مسابقه از API دریافت نشد")
 
-    # Prefer the currently featured day that actually has races, otherwise latest dated day.
     candidates = [d for d in days if d.get("races")]
     if not candidates:
         featured = [d for d in days if d.get("featured")]
@@ -960,32 +1281,47 @@ async def fetch_api_races(pg):
     if not api_races:
         raise RuntimeError("جدول مسابقات در API خالی است")
 
+    global CURRENT_RACE_DAY, CURRENT_TRACK
+    CURRENT_RACE_DAY = clean_text(day.get("name"))
+    CURRENT_TRACK = clean_text((day.get("track") or {}).get("name"))
+
     all_data = {}
-    sem = asyncio.Semaphore(4)
+    odds_sem = asyncio.Semaphore(4)
+    dorei_sem = asyncio.Semaphore(2)
 
     async def enrich(race):
         rid = safe_int(race.get("id"))
         rno = safe_int(race.get("number"))
         if rid is None or rno is None:
             return rno, []
-        async with sem:
+        async with odds_sem:
             odds_task = api_get_json(pg, f"/pools/race/{rid}/odds")
             survey_task = api_get_json(pg, f"/races/{rid}/survey-statistics")
             odds_payload, survey_payload = await asyncio.gather(odds_task, survey_task, return_exceptions=True)
         odds_map = _odds_by_runner(odds_payload) if not isinstance(odds_payload, Exception) else {}
+        quinella_map = _quinella_by_pair(odds_payload) if not isinstance(odds_payload, Exception) else {}
         survey_map = _survey_by_runner(survey_payload) if not isinstance(survey_payload, Exception) else {}
+        async with dorei_sem:
+            try:
+                dorei_payload = await api_get_json(pg, f"/dorei?race_id={rid}")
+                dorei_map = _dorei_by_runner(dorei_payload, rid)
+            except Exception as dorei_error:
+                print(f"Dorei fetch skipped R{rno}:", repr(dorei_error))
+                dorei_map = {}
+
         entries = []
         for runner in race.get("race_horses", []) or []:
             num = safe_int(runner.get("number"))
             if num is None:
                 continue
-            ho
-            rse_odds = _odds_for_runner(odds_map, runner)
+            horse_odds = _odds_for_runner(odds_map, runner)
             survey_percent = _survey_for_runner(survey_map, runner)
+            dorei = dorei_map.get(num, {})
             entries.append({
                 "num": num,
                 "n": clean_text(runner.get("horse_name") or f"اسب {num}"),
                 "race_id": rid,
+                "race_status": clean_text(race.get("status")),
                 "horse_id": safe_int(runner.get("id")),
                 "external_id": clean_text(runner.get("external_id") or ""),
                 "scratched": bool(runner.get("scratched")),
@@ -993,8 +1329,14 @@ async def fetch_api_races(pg):
                 "pishbar_odd": horse_odds.get("pishbar"),
                 "miyanbar_odd": horse_odds.get("miyanbar"),
                 "paybar_odd": horse_odds.get("paybar"),
+                "quinella_odds": quinella_map,
                 "survey_percent": survey_percent,
-                "weight": None, "ior": None, "perf": "ناموجود", "j": "نامشخص",
+                "dorei_amount": dorei.get("amount", 0),
+                "dorei_entries": dorei.get("entries", 0),
+                "dorei_sold": dorei.get("sold", 0),
+                "dorei_available": dorei.get("available", 0),
+                "weight": None, "ior": None, "perf": "ناموجود", "last_ranks": [],
+                "j": "نامشخص", "starts": None, "p1": None, "p2": None, "p3": None,
             })
         return rno, entries
 
@@ -1008,6 +1350,8 @@ async def fetch_api_races(pg):
 async def fetch_races_for_chat(chat_id, c):
     global SITE_WEATHER_CACHE
     SITE_WEATHER_CACHE = None
+    globals()["CURRENT_RACE_DAY"] = ""
+    globals()["CURRENT_TRACK"] = ""
     if not all([A, D, U]):
         await c.bot.send_message(chat_id, "⚠️ اطلاعات ورود سایت در تنظیمات ربات کامل نیست.")
         return None
@@ -1017,45 +1361,64 @@ async def fetch_races_for_chat(chat_id, c):
             browser, context = await make_browser_context(p)
             pg = await context.new_page()
             await pg.goto(SITE_URL, timeout=90000, wait_until="domcontentloaded")
-            await pg.wait_for_timeout(4500)
+            await pg.wait_for_timeout(3500)
             body = clean_text(await pg.locator("body").inner_text())
             SITE_WEATHER_CACHE = extract_site_weather(body) or SITE_WEATHER_CACHE
             if "ورود" in body[:500] or "login" in body[:500].lower():
                 await c.bot.send_message(chat_id, "⚠️ نشست ورود سایت منقضی شده است.")
                 return None
 
-            # API is authoritative for race IDs, horse numbers, live pool odds and survey.
             try:
                 races = await fetch_api_races(pg)
             except Exception as api_error:
                 print("API race fetch failed; trying visible racecard:", repr(api_error))
                 races = await get_all_races(pg)
 
-            # Enrich every runner with the official racecard performance page.
-            # This page includes last-rank sequence, starts/podiums, weight, IOR and coach.
+            # The /racecards page contains Next.js server data with current meeting
+            # entries for all rounds (not just the currently visible tab).
             try:
                 performance_rows = await fetch_racecard_performance(pg)
                 perf_by_id = {clean_text(x.get("horse_id")): x for x in performance_rows if x.get("horse_id")}
                 perf_by_name = {normalize_horse_name(x.get("name")): x for x in performance_rows if x.get("name")}
+                matched = 0
                 for horses in races.values():
                     for horse in horses:
-                        perf = perf_by_id.get(clean_text(horse.get("external_id"))) or perf_by_name.get(normalize_horse_name(horse.get("n")))
+                        perf = perf_by_id.get(clean_text(horse.get("external_id")))
+                        if not perf:
+                            perf = perf_by_name.get(normalize_horse_name(horse.get("n")))
                         if not perf:
                             continue
-                        for dest, srcfield in (("weight","weight"),("ior","ior"),("perf","perf"),
-                                              ("days_since_last","days_since_last"),("p1","p1"),
-                                              ("p2","p2"),("p3","p3"),("starts","starts"),
-                                              ("owner","owner"),("coach","coach"),("j","jockey")):
-                            val = perf.get(srcfield)
-                            if val not in (None, "", "ناموجود", "نامشخص"):
-                                horse[dest] = val
+                        matched += 1
+                        mapping = (
+                            ("weight", "weight"), ("ior", "ior"), ("perf", "perf"),
+                            ("last_ranks", "last_ranks"), ("last_race_date", "last_race_date"),
+                            ("days_since_last", "days_since_last"), ("p1", "p1"),
+                            ("p2", "p2"), ("p3", "p3"), ("starts", "starts"),
+                            ("owner", "owner"), ("coach", "coach"), ("j", "jockey"),
+                            ("father", "father"), ("mother", "mother"), ("sex", "sex"),
+                            ("birthdate", "birthdate"), ("race_round", "race_round"),
+                            ("race_distance", "race_distance"), ("race_class", "race_class"),
+                            ("race_plan", "race_plan"), ("race_condition", "race_condition"),
+                            ("race_start", "race_start"), ("race_temperature", "race_temperature"),
+                            ("race_week", "race_week"), ("race_date", "race_date"),
+                            ("race_blood", "race_blood"), ("race_age_class", "race_age_class"),
+                            ("race_prize_1", "race_prize_1"), ("race_prize_2", "race_prize_2"),
+                            ("race_prize_3", "race_prize_3"),
+                        )
+                        for dest, source in mapping:
+                            value = perf.get(source)
+                            if value not in (None, "", "ناموجود", "نامشخص", []):
+                                horse[dest] = value
+                        horse["performance_source"] = perf.get("source", "racecards")
+                print(f"racecard form enrichment: {matched}/{sum(len(v) for v in races.values())} runners")
             except Exception as perf_error:
                 print("racecard performance enrichment skipped:", repr(perf_error))
 
-            # DOM-only fields from participation page are merged by race and horse number.
+            # Visible participation-page information is a fallback only; do not overwrite
+            # structured API/racecards values with blanks or guessed data.
             try:
                 await pg.goto(SITE_URL, timeout=90000, wait_until="domcontentloaded")
-                await pg.wait_for_timeout(2200)
+                await pg.wait_for_timeout(1800)
                 dom_races = await get_all_races(pg)
                 for rno, horses in races.items():
                     dom_by_num = {safe_int(h.get("num")): h for h in dom_races.get(rno, [])}
@@ -1063,10 +1426,11 @@ async def fetch_races_for_chat(chat_id, c):
                         extra = dom_by_num.get(safe_int(horse.get("num")), {})
                         for field in ("weight", "ior", "perf", "j"):
                             value = extra.get(field)
-                            if value not in (None, "", "ناموجود", "نامشخص"):
+                            if horse.get(field) in (None, "", "ناموجود", "نامشخص", []) and value not in (None, "", "ناموجود", "نامشخص"):
                                 horse[field] = value
             except Exception as dom_error:
                 print("DOM enrichment skipped:", repr(dom_error))
+
             return races
     except Exception as e:
         await c.bot.send_message(chat_id, f"❌ دریافت جدول ناموفق بود:\n<code>{html.escape(str(e)[:800])}</code>", parse_mode="HTML")
@@ -1078,61 +1442,63 @@ async def fetch_races_for_chat(chat_id, c):
 
 def format_round_result(round_no, res, detailed=False):
     w, p, s = res["w"], res["p"], res["s"]
-    msg = (
-        f"\n🏁 <b>دور R{round_no}</b>\n"
-        f"🥇 <b>پیش‌بر:</b> {w['num']}-{html.escape(str(w['n']))} "
-        f"({w['model_prob']:.1f}٪)\n"
-        f"🥈 <b>میان‌بر:</b> {p['num']}-{html.escape(str(p['n']))} "
-        f"({p['model_prob']:.1f}٪)\n"
-        f"🥉 <b>پی‌بر:</b> {s['num']}-{html.escape(str(s['n']))} "
-        f"({s['model_prob']:.1f}٪)\n"
-        f"👥 <b>دوقلوی اصلی:</b> "
+    meta = res["horses"][0] if res.get("horses") else {}
+    race_bits = []
+    if meta.get("race_distance") is not None: race_bits.append(f"مسافت {meta['race_distance']} متر")
+    if meta.get("race_class"): race_bits.append(html.escape(str(meta['race_class'])))
+    if meta.get("race_start"): race_bits.append(f"استارت {html.escape(str(meta['race_start']))}")
+    if meta.get("race_temperature") is not None: race_bits.append(f"دمای پیست {meta['race_temperature']:.1f}°C")
+    msg = f"\n🏁 <b>دور R{round_no}</b>\n"
+    if race_bits:
+        msg += "🏟 " + " | ".join(race_bits) + "\n"
+    msg += (
+        f"🥇 <b>پیش‌بر مدل:</b> {w['num']}-{html.escape(str(w['n']))} ({w['model_prob']:.1f}٪)\n"
+        f"🥈 <b>میان‌بر مدل:</b> {p['num']}-{html.escape(str(p['n']))} ({p['model_prob']:.1f}٪)\n"
+        f"🥉 <b>پی‌بر مدل:</b> {s['num']}-{html.escape(str(s['n']))} ({s['model_prob']:.1f}٪)\n"
     )
-    if res["q"]:
-        q = res["q"]
-        msg += (
-            f"{q['h1']['num']}-{html.escape(str(q['h1']['n']))} + "
-            f"{q['h2']['num']}-{html.escape(str(q['h2']['n']))} "
-            f"({q['prob']:.1f}٪)\n"
-        )
-    else:
-        msg += "ناموجود\n"
-    msg += f"🎯 اطمینان تحلیل: {res['conf']}\n"
-    if not res.get("model_signal"):
-        msg += "ℹ️ سابقه فرم/چابکسوار در این دریافت کامل نبود؛ احتمال‌ها عمدتاً ترکیب ضرایب و مشارکت هستند.\n"
-    if not res["market_available"]:
-        msg += (
-            f"ℹ️ ضریب پیش‌بر برای {res.get('market_count', 0)} از "
-            f"{res.get('runner_count', 0)} اسب دریافت شد؛ موارد ناموجود با مقدار صفر فرض نشده‌اند.\n"
-        )
-    if not res["survey_available"]:
-        msg += (
-            f"ℹ️ مشارکت برای {res.get('survey_count', 0)} از "
-            f"{res.get('runner_count', 0)} اسب دریافت شد.\n"
-        )
+    q = res.get("q")
+    if q:
+        msg += f"👥 <b>دوقلوی پیشنهادی:</b> {q['h1']['num']}-{html.escape(str(q['h1']['n']))} + {q['h2']['num']}-{html.escape(str(q['h2']['n']))}"
+        if q.get("market_odd") is not None:
+            msg += f" | ضریب بازار {q['market_odd']:.2f}"
+        msg += f" | سهم مدل {q['prob']:.1f}٪\n"
+    msg += f"📡 <b>کیفیت داده و فاصله رتبه‌های مدل:</b> {res['conf']}\n"
+    msg += (
+        f"📚 فرم: {res.get('form_count', 0)}/{res.get('runner_count', 0)} اسب"
+        f" | کارنامه: {res.get('career_count', 0)}/{res.get('runner_count', 0)}"
+        f" | ضرایب: {res.get('market_count', 0)}/{res.get('runner_count', 0)}"
+        f" | مشارکت: {res.get('survey_count', 0)}/{res.get('runner_count', 0)}"
+        f" | دوره‌ای: {res.get('dorei_count', 0)}/{res.get('runner_count', 0)}\n"
+    )
+    msg += "ℹ️ درصدها سهم نسبی مدل هستند و احتمال بردِ کالیبره‌شده یا تضمین نتیجه نیستند.\n"
+    msg += "ℹ️ وزن و IOR و نام مربی نمایش داده می‌شوند؛ تا زمان اعتبارسنجی اثرشان با نتایج واقعی، به‌تنهایی امتیاز مثبت یا منفی نمی‌گیرند.\n"
     if detailed:
-        msg += "\n📊 <b>رتبه‌بندی اسب‌ها:</b>\n"
+        msg += "\n📊 <b>رتبه‌بندی و فرم اسب‌ها</b>\n"
         for rank, h in enumerate(res["horses"], 1):
-            market = f"{h['market_prob']:.1f}%" if h["market_prob"] is not None else "ناموجود"
-            odd_value = safe_float(h.get("pishbar_odd"))
-            mid_value = safe_float(h.get("miyanbar_odd"))
-            place_value = safe_float(h.get("paybar_odd"))
-            survey_value = safe_float(h.get("survey_percent"))
-            odd = f"{odd_value:.2f}" if odd_value is not None else "ناموجود"
-            mid_odd = f"{mid_value:.2f}" if mid_value is not None else "ناموجود"
-            place_odd = f"{place_value:.2f}" if place_value is not None else "ناموجود"
-            survey = f"{survey_value:.1f}%" if survey_value is not None else "ناموجود"
+            ranks = h.get("form_ranks") or []
+            ranks_text = "-".join(map(str, ranks[:10])) if ranks else "سابقه فرم موجود نیست"
+            starts = safe_int(h.get("starts")) or 0
+            p1, p2, p3 = (safe_int(h.get(k)) or 0 for k in ("p1", "p2", "p3"))
+            career = f"{p1}-{p2}-{p3}/{starts}" if starts else "ناموجود"
+            def show_num(value, places=1):
+                return f"{value:.{places}f}" if isinstance(value, (int, float)) else "ناموجود"
             msg += (
-                f"{rank}) شماره {h['num']} - {html.escape(str(h['n']))}"
-                f" | مدل {h['model_prob']:.1f}% | پیش‌بر {odd}"
-                f" | میان‌بر {mid_odd} | پی‌بر {place_odd}"
-                f" | بازار {market} | مشارکت {survey}"
-                f" | فرم {html.escape(str(h.get('perf') or 'ناموجود'))}"
-                f" | وزن {html.escape(str(h.get('weight') or 'ناموجود'))}"
-                f" | IOR {html.escape(str(h.get('ior') if h.get('ior') is not None else 'ناموجود'))}"
-                f" | روز از آخرین مسابقه {html.escape(str(h.get('days_since_last') if h.get('days_since_last') is not None else 'ناموجود'))}"
-                f" | مربی {html.escape(str(h.get('coach') or 'ناموجود'))}"
-                f" | چابکسوار {html.escape(str(h.get('j') or 'نامشخص'))}\n"
+                f"\n<b>{rank}. شماره {h['num']} | {html.escape(str(h['n']))}</b>"
+                f" | سهم مدل {h['model_prob']:.1f}٪\n"
+                f"   فرم اخیر: <code>{html.escape(ranks_text)}</code>"
+                f" | روند فرم: {html.escape(str(h.get('form_trend') or 'ناموجود'))}\n"
+                f"   کارنامه اول-دوم-سوم/استارت: {career}"
+                f" | درصد برد: {show_num(h.get('win_rate'))}٪"
+                f" | درصد سه مقام اول: {show_num(h.get('podium_rate'))}٪\n"
+                f"   وزن: {html.escape(str(h.get('weight') if h.get('weight') is not None else 'ناموجود'))}"
+                f" | IOR: {html.escape(str(h.get('ior') if h.get('ior') is not None else 'ناموجود'))}"
+                f" | روز از آخرین مسابقه: {html.escape(str(h.get('days_since_last') if h.get('days_since_last') is not None else 'ناموجود'))}\n"
+                f"   ضریب پیش‌بر/میان‌بر/پی‌بر: {show_num(safe_float(h.get('pishbar_odd')),2)} / {show_num(safe_float(h.get('miyanbar_odd')),2)} / {show_num(safe_float(h.get('paybar_odd')),2)}"
+                f" | مشارکت: {show_num(safe_float(h.get('survey_percent')))}٪\n"
+                f"   دوره‌ای: {show_num(safe_float(h.get('dorei_amount')),0)}"
+                f" | مالک: {html.escape(str(h.get('owner') or 'ناموجود'))}"
+                f" | مربی: {html.escape(str(h.get('coach') or 'ناموجود'))}"
+                f" | چابکسوار: {html.escape(str(h.get('j') or 'ثبت نشده'))}\n"
             )
     return msg + "━━━━━━━━━━━━━━\n"
 
@@ -1141,37 +1507,28 @@ async def process_odds(
     chat_id, c, specific_round=None, all_rounds=False,
     bet_amount=None, is_reminder=False
 ):
-    if (
-        await get_github_var("AUTO_UPDATE", "true")
-    ).lower() == "false" and not is_reminder:
+    if (await get_github_var("AUTO_UPDATE", "true")).lower() == "false" and not is_reminder:
         return await c.bot.send_message(chat_id, "🛑 ربات توسط مدیریت خاموش شده است.")
     if not is_reminder:
-        await c.bot.send_message(chat_id, "⏳ در حال دریافت و تحلیل جدول مسابقات...")
+        await c.bot.send_message(chat_id, "⏳ در حال دریافت جدول، فرم اسب‌ها، ضرایب، مشارکت و اطلاعات دوره‌ای...")
     races = await fetch_races_for_chat(chat_id, c)
     if not races:
         return
     weather = await get_weather()
     available = sorted(races.keys())
-    if specific_round is not None:
-        selected = [specific_round] if specific_round in races else []
-    elif all_rounds:
-        selected = available
-    else:
-        selected = []
-
+    selected = ([specific_round] if specific_round in races else []) if specific_round is not None else (available if all_rounds else [])
     if not selected:
-        await c.bot.send_message(
-            chat_id,
-            "⚠️ دور درخواستی در جدول فعلی وجود ندارد.\n"
-            f"دورهای موجود: {', '.join('R'+str(x) for x in available)}",
-        )
+        await c.bot.send_message(chat_id, "⚠️ دور درخواستی در جدول فعلی وجود ندارد.\nدورهای موجود: " + ", ".join("R" + str(x) for x in available))
         return
-
-    msg = "🏇 <b>تحلیل مسابقات</b>\n" + weather + "\n"
+    msg = "🏇 <b>تحلیل مسابقات</b>\n"
+    if globals().get("CURRENT_RACE_DAY"):
+        msg += f"📅 {html.escape(CURRENT_RACE_DAY)}\n"
+    if globals().get("CURRENT_TRACK"):
+        msg += f"📍 پیست: {html.escape(CURRENT_TRACK)}\n"
+    msg += weather + "\n"
     if bet_amount:
         msg += f"💰 سرمایه ثبت‌شده: <code>{bet_amount:,}</code> تومان\n"
     msg += "━━━━━━━━━━━━━━\n"
-
     for r in selected:
         try:
             res = analyze_horses([dict(x) for x in races[r]])
@@ -1179,18 +1536,14 @@ async def process_odds(
             if specific_round is not None:
                 await save_to_history(res, r)
         except Exception as e:
-            msg += f"\n🏁 دور R{r}: ⚠️ تحلیل نشد ({clean_text(e)})\n"
-    msg += "\n⚠️ تحلیل آماری تضمین نتیجه نیست. ضرایب و مشارکت از API سایت دریافت می‌شوند؛ اگر داده‌ای موجود نباشد در رتبه‌بندی وارد نمی‌شود."
+            msg += f"\n🏁 <b>دور R{r}</b>: ⚠️ تحلیل نشد: {html.escape(clean_text(e))}\n━━━━━━━━━━━━━━\n"
+    msg += "\n⚠️ اطلاعات مفقود با صفر جایگزین نشده است. خروجی آماری است و تضمین نتیجه یا توصیه شرط‌بندی نیست."
     await send_long_message(c, chat_id, msg)
 
 
 async def process_quinellas(chat_id, c, variant_type):
-    titles = {
-        "q_safe": "🟢 دوقلوی امن",
-        "q_value": "💎 دوقلوی ارزش",
-        "q_lucky": "🍀 دوقلوی شانسی",
-    }
-    await c.bot.send_message(chat_id, "⏳ در حال بررسی دوقلوها...")
+    titles = {"q_safe": "🟢 دوقلوی کم‌ریسک‌تر مدل", "q_value": "💎 بررسی ارزش دوقلو", "q_lucky": "🍀 دوقلوی پرریسک"}
+    await c.bot.send_message(chat_id, "⏳ در حال بررسی ضرایب دوقلو و فرم اسب‌ها...")
     races = await fetch_races_for_chat(chat_id, c)
     if not races:
         return
@@ -1207,28 +1560,28 @@ async def process_quinellas(chat_id, c, variant_type):
         if variant_type == "q_safe":
             chosen = candidates[0]
         elif variant_type == "q_value":
-            # بدون ضریب واقعی بازار، ارزش شرط قابل محاسبه نیست.
-            # بهترین ترکیب رتبه‌های 2 تا 4 فقط به عنوان گزینه پرریسک معرفی می‌شود.
-            subset = [
-                x for x in candidates
-                if x["h1"]["model_prob"] < 35 or x["h2"]["model_prob"] < 35
-            ]
-            chosen = max(subset, key=lambda x: x["prob"]) if subset else candidates[0]
+            priced = [x for x in candidates if x.get("market_odd") and x.get("value_ratio") is not None]
+            positive = [x for x in priced if x["value_ratio"] > 1.05]
+            if not positive:
+                msg += f"\n🏁 دور R{r}: ضریب دوقلوی قابل‌مقایسه یا ارزش مثبتِ قابل بررسی پیدا نشد.\n"
+                continue
+            chosen = max(positive, key=lambda x: x["value_ratio"])
         else:
-            subset = [
-                x for x in candidates
-                if x["h1"]["model_prob"] < 20 and x["h2"]["model_prob"] < 20
-            ]
-            chosen = max(subset, key=lambda x: x["prob"]) if subset else candidates[-1]
+            # Select a model long-shot pair: at least one selection outside the top two.
+            outsiders = [x for x in candidates if x["h1"] not in res["horses"][:2] or x["h2"] not in res["horses"][:2]]
+            chosen = max(outsiders, key=lambda x: x["prob"]) if outsiders else candidates[-1]
         msg += (
             f"\n🏁 <b>دور R{r}</b>\n"
-            f"👥 {chosen['h1']['num']}-{chosen['h1']['n']} + "
-            f"{chosen['h2']['num']}-{html.escape(str(chosen['h2']['n']))}\n"
-            f"📊 احتمال تخمینی: {chosen['prob']:.1f}%\n"
+            f"👥 {chosen['h1']['num']}-{html.escape(str(chosen['h1']['n']))} + {chosen['h2']['num']}-{html.escape(str(chosen['h2']['n']))}\n"
+            f"📊 سهم تخمینی مدل: {chosen['prob']:.1f}٪"
         )
-        if variant_type == "q_value":
-            msg += "ℹ️ ارزش واقعی فقط با ضریب پرداختی بازار قابل محاسبه است.\n"
-        msg += "━━━━━━━━━━━━━━\n"
+        if chosen.get("market_odd") is not None:
+            msg += f" | ضریب واقعی ثبت‌شده: {chosen['market_odd']:.2f}"
+            msg += f" | نسبت ارزش مدل: {chosen['value_ratio']:.2f}"
+        elif variant_type == "q_value":
+            msg += " | ضریب بازار ناموجود"
+        msg += "\n━━━━━━━━━━━━━━\n"
+    msg += "\n⚠️ احتمال‌های مدل هنوز با داده‌های تاریخی مسابقات کالیبره نشده‌اند."
     await send_long_message(c, chat_id, msg)
 
 
@@ -1271,13 +1624,13 @@ async def process_multileg(chat_id, c, leg_type, bet_amount=None):
         + "\n\n<code>"
         + " | ".join(picks)
         + "</code>\n\n"
-        "⚠️ ترکیب چندپره ریسک بالایی دارد و هیچ تضمینی برای برد ندارد."
+        "⚠️ ترکیب چندپره ریسک بالایی دارد؛ سهم‌های مدل احتمال کالیبره‌شده نیستند و تضمینی وجود ندارد."
     )
     await send_long_message(c, chat_id, msg)
 
 
 async def process_surprises(chat_id, c, mode, bet_amount=None):
-    await c.bot.send_message(chat_id, "⏳ در حال بررسی گزینه‌های شگفتی...")
+    await c.bot.send_message(chat_id, "⏳ در حال بررسی اسب‌ها و ترکیب‌های شگفتی...")
     races = await fetch_races_for_chat(chat_id, c)
     if not races:
         return
@@ -1290,14 +1643,16 @@ async def process_surprises(chat_id, c, mode, bet_amount=None):
             msg += f"\n🏁 دور R{r}: داده کافی نیست ({html.escape(clean_text(exc))})\n"
             continue
         if mode == "sur_h":
-            h = res["su"]
-            msg += (
-                f"\n🏁 دور R{r}: {h['num']}-{h['n']} "
-                f"({h['model_prob']:.1f}٪)\n"
-            )
+            choices = [h for h in res["horses"][2:] if h.get("form_score") is not None or h.get("market_prob") is not None]
+            h = max(choices, key=lambda x: x["model_prob"]) if choices else res["su"]
+            msg += f"\n🏁 دور R{r}: {h['num']}-{html.escape(str(h['n']))} | سهم مدل {h['model_prob']:.1f}٪\n"
+            msg += f"   فرم: {'-'.join(map(str,h.get('form_ranks') or [])) or 'ناموجود'}\n"
         else:
-            msg += f"\n🏁 دور R{r}: {res['qs']}\n"
-    msg += "\n⚠️ این گزینه‌ها پرریسک هستند."
+            candidates = [x for x in res["q_candidates"] if x["h1"] not in res["horses"][:2] or x["h2"] not in res["horses"][:2]]
+            chosen = max(candidates, key=lambda x: x["prob"]) if candidates else (res["q"] or None)
+            if chosen:
+                msg += f"\n🏁 دور R{r}: {chosen['h1']['num']} + {chosen['h2']['num']} | سهم مدل {chosen['prob']:.1f}٪\n"
+    msg += "\n⚠️ گزینه‌های شگفتی پرریسک‌اند و تضمین نتیجه ندارند."
     await send_long_message(c, chat_id, msg)
 
 
@@ -1310,7 +1665,7 @@ async def process_value_bets(chat_id, c, bet_amount=None):
     races = await fetch_races_for_chat(chat_id, c)
     if not races:
         return
-    msg = "💎 <b>شکار ارزش</b>\n━━━━━━━━━━━━━━\n"
+    msg = "💎 <b>اختلاف مدل با بازار - غربالگری اولیه</b>\n━━━━━━━━━━━━━━\n"
     found = False
     for r in sorted(races):
         try:
@@ -1323,7 +1678,7 @@ async def process_value_bets(chat_id, c, bet_amount=None):
             continue
         candidates = [
             h for h in res["horses"]
-            if h["edge"] is not None and h["edge"] >= 3
+            if h["edge"] is not None and h["edge"] >= 3 and safe_float(h.get("pishbar_odd")) is not None
         ]
         if candidates:
             found = True
@@ -1334,7 +1689,8 @@ async def process_value_bets(chat_id, c, bet_amount=None):
                     f" | اختلاف با بازار {h['edge']:+.1f}%\n"
                 )
     if not found:
-        msg += "\n⚠️ با داده‌های فعلی، گزینه ارزش قابل تأییدی پیدا نشد."
+        msg += "\n⚠️ اختلاف قابل بررسی با داده‌های فعلی پیدا نشد."
+    msg += "\n⚠️ این غربالگری بر پایه سهم نسبی مدل است؛ بازده یا ارزش شرط واقعی را اثبات نمی‌کند."
     await send_long_message(c, chat_id, msg)
 
 
@@ -1476,9 +1832,33 @@ async def cmd_debug(u: Update, c: C):
                     entry = {"url": response.url, "method": req.method,
                              "status": response.status, "resource_type": req.resource_type,
                              "content_type": ctype}
+                    # Do not archive personal identity, balance, banking, transaction or bet records.
+                    if re.search(
+                        r"/(?:auth/|users/(?:me|balance)|financial/|bank-accounts(?:[/?]|$)|"
+                        r"transactions(?:[/?]|$)|wallet(?:[/?]|$)|bets(?:[/?]|$)|payments(?:[/?]|$))",
+                        response.url, re.I,
+                    ):
+                        entry["body_saved"] = False
+                        entry["redacted_reason"] = "personal/account endpoint"
+                        network_log.append(entry)
+                        return
                     network_log.append(entry)
                     if "json" in ctype.lower() or "text/" in ctype.lower():
                         body = await response.body()
+                        # DOREI responses include the public pool data needed for analysis,
+                        # but also account-specific my_horse_ids / my_group_ids. Strip those.
+                        if "json" in ctype.lower() and re.search(r"/dorei(?:[/?]|$)", response.url, re.I):
+                            try:
+                                payload = json.loads(body.decode("utf-8", errors="replace"))
+                                payload_data = payload.get("data") if isinstance(payload, dict) else None
+                                if isinstance(payload_data, dict):
+                                    payload_data.pop("my_horse_ids", None)
+                                    payload_data.pop("my_group_ids", None)
+                                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                            except Exception:
+                                entry["body_saved"] = False
+                                entry["redacted_reason"] = "could not sanitize personal DOREI fields"
+                                return
                         if len(body) <= 2_000_000:
                             base = re.sub(r"[^a-zA-Z0-9._-]+", "_", response.url.split("?")[0].split("/")[-1])[:80] or "response"
                             fname = f"{len(network_log):03d}_{base}.txt"
@@ -1492,8 +1872,6 @@ async def cmd_debug(u: Update, c: C):
             pages = [
                 ("home", SITE_URL), ("odds", SITE_URL.rstrip("/") + "/odds"),
                 ("dorei", SITE_URL.rstrip("/") + "/dorei"),
-                ("bets", SITE_URL.rstrip("/") + "/bets"),
-                ("wallet", SITE_URL.rstrip("/") + "/wallet"),
                 ("racecards", "https://asbdavani.app/racecards"),
                 ("live", "https://asbdavani.app/live"),
             ]
@@ -1501,14 +1879,17 @@ async def cmd_debug(u: Update, c: C):
                 try:
                     await pg.goto(url, timeout=90000, wait_until="domcontentloaded")
                     await pg.wait_for_timeout(3500)
-                    with open(os.path.join(dump_dir, label + ".html"), "w", encoding="utf-8") as f:
-                        f.write(await pg.content())
-                    try:
-                        body_text = await pg.locator("body").inner_text(timeout=5000)
-                        with open(os.path.join(dump_dir, label + ".txt"), "w", encoding="utf-8") as f:
-                            f.write(body_text)
-                    except Exception:
-                        pass
+                    # Visit DOREI to observe its network endpoint, but do not archive
+                    # the personalized page HTML or rendered account-specific details.
+                    if label != "dorei":
+                        with open(os.path.join(dump_dir, label + ".html"), "w", encoding="utf-8") as f:
+                            f.write(await pg.content())
+                        try:
+                            body_text = await pg.locator("body").inner_text(timeout=5000)
+                            with open(os.path.join(dump_dir, label + ".txt"), "w", encoding="utf-8") as f:
+                                f.write(body_text)
+                        except Exception:
+                            pass
                 except Exception as ex:
                     with open(os.path.join(dump_dir, label + "_ERROR.txt"), "w", encoding="utf-8") as f:
                         f.write(url + "\n" + str(ex))
@@ -1736,7 +2117,7 @@ async def button_callback(u: Update, c: C):
     elif data == "weather":
         await query.message.reply_text(await get_weather())
     elif data == "change_city":
-        await query.message.reply_text("🏙 مکان فعلی مسابقات از سایت خوانده می‌شود.")
+        await query.message.reply_text("🏙 پیست و محل مسابقه به‌صورت خودکار از روز مسابقه دریافت می‌شود؛ تغییر دستی شهر هنوز در نسخه فعلی فعال نیست.")
     elif data == "bet_set":
         c.user_data["awaiting_bet"] = True
         current = c.user_data.get("bet_amount", 0)
