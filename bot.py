@@ -849,7 +849,6 @@ def _survey_by_runner(survey_payload):
     return result
 
 async def fetch_api_races(pg):
-    debug_info = {}
     days_payload = await api_get_json(pg, "/races/days?limit=50&offset=0&has_races=true")
     days = _api_data(days_payload).get("race_days", [])
     if not days:
@@ -859,7 +858,6 @@ async def fetch_api_races(pg):
         raise RuntimeError("روز مسابقه از API دریافت نشد")
 
     today = datetime.now().strftime("%Y-%m-%d")
-    # همه روزهایی که مسابقه دارند یا featured هستند یا تاریخ >= امروز دارند
     candidates = [d for d in days if d.get("races") or d.get("featured")]
     if not candidates:
         candidates = days
@@ -870,13 +868,9 @@ async def fetch_api_races(pg):
         is_future = 1 if date_s >= today else 0
         return (is_featured, is_future, date_s)
 
-    # همه کاندیدها را به ترتیب اولویت امتحان کن تا اولین روزی که اسب دارد پیدا شود
     ordered = sorted(candidates, key=day_key, reverse=True)
-    debug_info["days_total"] = len(days)
-    debug_info["candidates"] = len(ordered)
 
     chosen_day = None
-    chosen_code = None
     chosen_races = None
     for day in ordered:
         id_dict = day.get("id", {})
@@ -889,7 +883,6 @@ async def fetch_api_races(pg):
             api_races = race_data.get("races", [])
             if api_races:
                 chosen_day = day
-                chosen_code = code
                 chosen_races = api_races
                 break
         except Exception as e:
@@ -897,7 +890,7 @@ async def fetch_api_races(pg):
             continue
 
     if not chosen_day:
-        raise RuntimeError(f"هیچ روزی جدول مسابقه نداشت (days={debug_info.get('days_total',0)})")
+        raise RuntimeError("هیچ روزی جدول مسابقه در API نداشت")
 
     id_dict = chosen_day.get("id", {})
     day_city = clean_text(id_dict.get("name")) if isinstance(id_dict, dict) else "نامشخص"
@@ -993,9 +986,8 @@ async def fetch_races_for_chat(chat_id, c):
                 print(f"[DEBUG] API races count: {len(races)} -> {sorted(races.keys())}")
             except Exception as api_error:
                 api_error_msg = str(api_error)
-                print(f"[DEBUG] API failed, using fallback: {api_error}")
+                print(f"[DEBUG] API failed: {api_error}")
 
-            # همیشه برای غنی‌سازی وزن/فرم از racecard table استفاده کن
             try:
                 table_data = await fetch_racecard_table(pg)
                 print(f"[DEBUG] racecard table rounds: {list(table_data.keys())}")
