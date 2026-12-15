@@ -369,7 +369,6 @@ async def make_browser_context(p):
     return browser, context
 
 async def extract_race_columns(pg):
-    # منتظر ماندن تا کانتینر مسابقه رندر شود
     try:
         await pg.wait_for_selector(
             'main div.flex.items-start.user-select-none',
@@ -620,15 +619,14 @@ def analyze_horses(horses):
     if len(horses) < 2:
         raise ValueError("برای تحلیل حداقل دو اسب فعال لازم است.")
 
-    forms = [decayed_form(h.get("perf")) for h in horses]
     raw_scores = [_history_score(h) for h in horses]
     has_form = _has_form_signal(horses)
     has_stats = _has_stats_signal(horses)
 
     market = _normalized_inverse_odds(horses, "pishbar_odd")
     survey = _normalized_percentages(horses, "survey_percent")
-    has_market = market is not None and all(x is not None for x in market)
-    has_survey = survey is not None and all(x is not None for x in survey)
+    has_market = any(x is not None and x > 0 for x in market)
+    has_survey = any(x is not None and x > 0 for x in survey)
 
     if not (has_form or has_stats or has_market or has_survey):
         return {
@@ -645,17 +643,20 @@ def analyze_horses(horses):
         base = [1.0 / len(horses)] * len(horses)
 
     if has_market and has_survey and (has_form or has_stats):
-        final = [0.58 * market[i] + 0.14 * survey[i] + 0.28 * base[i] for i in range(len(horses))]
+        final = [
+            (0.58 * (market[i] or 0) + 0.14 * (survey[i] or 0) + 0.28 * base[i])
+            for i in range(len(horses))
+        ]
     elif has_market and (has_form or has_stats):
-        final = [0.68 * market[i] + 0.32 * base[i] for i in range(len(horses))]
+        final = [(0.68 * (market[i] or 0) + 0.32 * base[i]) for i in range(len(horses))]
     elif has_market and has_survey:
-        final = [0.82 * market[i] + 0.18 * survey[i] for i in range(len(horses))]
+        final = [(0.82 * (market[i] or 0) + 0.18 * (survey[i] or 0)) for i in range(len(horses))]
     elif has_market:
-        final = market[:]
+        final = [(market[i] or 0) for i in range(len(horses))]
     elif has_survey and (has_form or has_stats):
-        final = [0.55 * survey[i] + 0.45 * base[i] for i in range(len(horses))]
+        final = [(0.55 * (survey[i] or 0) + 0.45 * base[i]) for i in range(len(horses))]
     elif has_survey:
-        final = survey[:]
+        final = [(survey[i] or 0) for i in range(len(horses))]
     else:
         final = base[:]
 
@@ -663,8 +664,8 @@ def analyze_horses(horses):
     final = [x / total for x in final]
 
     for i, h in enumerate(horses):
-        h["market_prob"] = market[i] * 100 if has_market else None
-        h["survey_prob"] = survey[i] * 100 if has_survey else None
+        h["market_prob"] = (market[i] or 0) * 100 if has_market else None
+        h["survey_prob"] = (survey[i] or 0) * 100 if has_survey else None
         h["form_prob"] = base[i] * 100
         h["model_prob"] = final[i] * 100
         h["edge"] = h["form_prob"] - h["market_prob"] if h["market_prob"] is not None and (has_form or has_stats) else None
@@ -679,7 +680,7 @@ def analyze_horses(horses):
         h["place_ev"] = (independent_place / 100.0 * place_odd - 1.0) * 100 if place_odd and place_odd > 1 and (has_form or has_stats) else None
 
     ranked = sorted(horses, key=lambda x: x["model_prob"], reverse=True)
-    
+
     if len(ranked) > 1 and abs(ranked[0]["model_prob"] - ranked[-1]["model_prob"]) < 0.01:
         return {
             "horses": [], "w": None, "p": None, "s": None,
@@ -850,11 +851,19 @@ async def fetch_api_races(pg):
     if not days:
         raise RuntimeError("روز مسابقه از API دریافت نشد")
 
+    # انتخاب روز مسابقه: اولین روزی که featured است یا تاریخش >= امروز است و مسابقه دارد
+    today = datetime.now().strftime("%Y-%m-%d")
     candidates = [d for d in days if d.get("races")]
     if not candidates:
-        featured = [d for d in days if d.get("featured")]
-        candidates = featured or days
-    day = sorted(candidates, key=lambda d: (bool(d.get("featured")), str(d.get("date") or "")), reverse=True)[0]
+        candidates = [d for d in days if d.get("featured")] or days
+
+    def day_key(d):
+        date_s = str(d.get("date") or "")[:10]
+        is_featured = 1 if d.get("featured") else 0
+        is_future = 1 if date_s >= today else 0
+        return (is_featured, is_future, date_s)
+
+    day = sorted(candidates, key=day_key, reverse=True)[0]
     
     id_dict = day.get("id", {})
     day_code = safe_int(id_dict.get("code")) if isinstance(id_dict, dict) else None
@@ -953,52 +962,57 @@ async def fetch_races_for_chat(chat_id, c):
                 return None
 
             races = {}
+            api_error_msg = None
             try:
                 races = await fetch_api_races(pg)
-                print(f"[DEBUG] API races count: {len(races)}")
+                print(f"[DEBUG] API races count: {len(races)} -> {sorted(races.keys())}")
             except Exception as api_error:
+                api_error_msg = str(api_error)
                 print(f"[DEBUG] API failed, using fallback: {api_error}")
 
-            try:
-                table_data = await fetch_racecard_table(pg)
-                print(f"[DEBUG] racecard table rounds: {list(table_data.keys())}")
-                if table_data:
-                    for rno, horses in table_data.items():
-                        if rno not in races:
-                            races[rno] = []
-                        existing_by_num = {h['num']: h for h in races[rno]}
-                        for th in horses:
-                            if th['num'] in existing_by_num:
-                                existing_by_num[th['num']]['n'] = th.get('n') or existing_by_num[th['num']]['n']
-                                existing_by_num[th['num']]['weight'] = th.get('weight') or existing_by_num[th['num']]['weight']
-                                existing_by_num[th['num']]['perf'] = th.get('perf') or existing_by_num[th['num']]['perf']
-                                existing_by_num[th['num']]['j'] = th.get('j') or existing_by_num[th['num']]['j']
-                            else:
-                                races[rno].append(th)
-            except Exception as table_err:
-                print("Racecard table enrichment skipped:", repr(table_err))
+            # اگر API جواب داد و داده داشت، نیازی به DOM نیست
+            if not races:
+                try:
+                    table_data = await fetch_racecard_table(pg)
+                    print(f"[DEBUG] racecard table rounds: {list(table_data.keys())}")
+                    if table_data:
+                        for rno, horses in table_data.items():
+                            races.setdefault(rno, [])
+                            existing_by_num = {h['num']: h for h in races[rno]}
+                            for th in horses:
+                                if th['num'] in existing_by_num:
+                                    existing_by_num[th['num']]['n'] = th.get('n') or existing_by_num[th['num']]['n']
+                                    existing_by_num[th['num']]['weight'] = th.get('weight') or existing_by_num[th['num']]['weight']
+                                    existing_by_num[th['num']]['perf'] = th.get('perf') or existing_by_num[th['num']]['perf']
+                                    existing_by_num[th['num']]['j'] = th.get('j') or existing_by_num[th['num']]['j']
+                                else:
+                                    races[rno].append(th)
+                except Exception as table_err:
+                    print("Racecard table enrichment skipped:", repr(table_err))
 
-            try:
-                await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
-                await pg.wait_for_timeout(2000)
-                dom_races = await get_all_races(pg)
-                print(f"[DEBUG] DOM races count: {len(dom_races)}")
-                for rno, horses in dom_races.items():
-                    if rno not in races:
-                        races[rno] = []
-                    if not races[rno]:
-                        races[rno] = horses
-                        continue
-                    dom_by_num = {safe_int(h.get("num")): h for h in horses}
-                    for horse in races[rno]:
-                        extra = dom_by_num.get(safe_int(horse.get("num")), {})
-                        for field in ("weight", "ior", "perf", "j"):
-                            value = extra.get(field)
-                            if value not in (None, "", "ناموجود", "نامشخص") and horse.get(field) in (None, "", "ناموجود", "نامشخص"):
-                                horse[field] = value
-            except Exception as dom_error:
-                print("DOM enrichment skipped:", repr(dom_error))
-                
+                try:
+                    await pg.goto(SITE_URL, timeout=75000, wait_until="domcontentloaded")
+                    await pg.wait_for_timeout(2000)
+                    dom_races = await get_all_races(pg)
+                    print(f"[DEBUG] DOM races count: {len(dom_races)} -> {sorted(dom_races.keys())}")
+                    for rno, horses in dom_races.items():
+                        if rno not in races or not races[rno]:
+                            races[rno] = horses
+                        else:
+                            dom_by_num = {safe_int(h.get("num")): h for h in horses}
+                            for horse in races[rno]:
+                                extra = dom_by_num.get(safe_int(horse.get("num")), {})
+                                for field in ("weight", "ior", "perf", "j"):
+                                    value = extra.get(field)
+                                    if value not in (None, "", "ناموجود", "نامشخص") and horse.get(field) in (None, "", "ناموجود", "نامشخص"):
+                                        horse[field] = value
+                except Exception as dom_error:
+                    print("DOM enrichment skipped:", repr(dom_error))
+
+            if not races and api_error_msg:
+                await c.bot.send_message(chat_id, f"⚠️ دریافت داده ناموفق بود.\nخطای API: <code>{html.escape(api_error_msg[:500])}</code>", parse_mode="HTML")
+                return None
+
             return races
     except Exception as e:
         await c.bot.send_message(chat_id, f"❌ دریافت جدول ناموفق بود:\n<code>{html.escape(str(e)[:800])}</code>", parse_mode="HTML")
