@@ -1494,8 +1494,9 @@ def format_round_result(round_no, res, detailed=False):
         ("دوره‌ای", res.get("dorei_count", 0)),
     ]
     quality = "  |  ".join(f"{name} {count}/{total}" for name, count in coverage)
-    msg += f"\n📡 <b>پوشش داده‌ها:</b> {esc(res.get('conf'))}\n{quality}\n"
-    msg += "ℹ️ سهم مدل، احتمال قطعی برد نیست.\n"
+    if detailed:
+        msg += f"\n📡 <b>پوشش داده‌ها:</b> {esc(res.get('conf'))}\n{quality}\n"
+        msg += "ℹ️ سهم مدل، احتمال قطعی برد نیست.\n"
 
     if detailed:
         msg += "\n━━━━━━━━━━━━━━\n<b>📋 فهرست اسب‌ها (رتبه مدل)</b>\n"
@@ -1564,12 +1565,13 @@ async def process_odds(
     for r in selected:
         try:
             res = analyze_horses([dict(x) for x in races[r]])
-            msg += format_round_result(r, res, detailed=(specific_round is not None))
+            msg += format_round_result(r, res, detailed=False)
             if specific_round is not None:
                 await save_to_history(res, r)
         except Exception as e:
             msg += f"\n🏁 <b>دور R{r}</b>: ⚠️ تحلیل نشد: {html.escape(clean_text(e))}\n━━━━━━━━━━━━━━\n"
-    msg += "\nℹ️ داده‌های ناموجود حذف شده‌اند؛ سهم مدل پیش‌بینی قطعی یا تضمین نتیجه نیست."
+    if all_rounds or specific_round is None:
+        msg += "\nℹ️ سهم مدل تخمینی است و تضمین نتیجه نیست."
     await send_long_message(c, chat_id, msg)
 
 
