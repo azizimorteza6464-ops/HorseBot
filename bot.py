@@ -1099,7 +1099,6 @@ async def cmd_admin_panel(chat_id, c):
     )
 
 
-
 # ======================== اجرای تحلیل‌ها ========================
 
 async def api_get_json(pg, path):
