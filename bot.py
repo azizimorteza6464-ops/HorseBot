@@ -1340,8 +1340,12 @@ async def fetch_api_races(pg):
             return None
         value = str(raw).strip()
         try:
-            # پشتیبانی از تاریخ ISO با یا بدون ساعت و منطقه زمانی
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+            # تاریخ‌های دارای منطقه زمانی را ابتدا به ساعت رسمی ایران تبدیل کن؛
+            # date() مستقیم روی UTC ممکن است روز مسابقه را یک روز جابه‌جا کند.
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(ZoneInfo("Asia/Tehran"))
+            return parsed.date()
         except (ValueError, TypeError):
             try:
                 return datetime.strptime(value[:10], "%Y-%m-%d").date()
@@ -1499,8 +1503,15 @@ async def fetch_races_for_chat(chat_id, c):
                         + html.escape(str(api_error).replace("NO_TODAY_RACE:", ""))
                     )
                     return None
-                print("API race fetch failed; trying visible racecard:", repr(api_error))
-                races = await get_all_races(pg)
+                # به صفحه نمایشی fallback نکن: صفحه ممکن است مسابقه فردا را
+                # نشان دهد و دورهای هم‌نام را به‌اشتباه به‌جای مسابقه امروز وارد کند.
+                print("API race fetch failed; refusing unsafe date fallback:", repr(api_error))
+                await c.bot.send_message(
+                    chat_id,
+                    "⚠️ دریافت برنامه دقیق امروز از API ناموفق بود. برای جلوگیری از تحلیل مسابقه فردا یا روز دیگر، تحلیل متوقف شد.\n"
+                    + html.escape(str(api_error)[:700])
+                )
+                return None
 
             # The /racecards page contains Next.js server data with current meeting
             # entries for all rounds (not just the currently visible tab).
@@ -1542,22 +1553,8 @@ async def fetch_races_for_chat(chat_id, c):
             except Exception as perf_error:
                 print("racecard performance enrichment skipped:", repr(perf_error))
 
-            # Visible participation-page information is a fallback only; do not overwrite
-            # structured API/racecards values with blanks or guessed data.
-            try:
-                await pg.goto(SITE_URL, timeout=90000, wait_until="domcontentloaded")
-                await pg.wait_for_timeout(1800)
-                dom_races = await get_all_races(pg)
-                for rno, horses in races.items():
-                    dom_by_num = {safe_int(h.get("num")): h for h in dom_races.get(rno, [])}
-                    for horse in horses:
-                        extra = dom_by_num.get(safe_int(horse.get("num")), {})
-                        for field in ("weight", "ior", "perf", "j"):
-                            value = extra.get(field)
-                            if horse.get(field) in (None, "", "ناموجود", "نامشخص", []) and value not in (None, "", "ناموجود", "نامشخص"):
-                                horse[field] = value
-            except Exception as dom_error:
-                print("DOM enrichment skipped:", repr(dom_error))
+            # داده‌های تکمیلی فقط از racecards و با تطبیق اسب گرفته می‌شوند؛
+            # استخراج DOM دورهای صفحه اصلی حذف شد تا اطلاعات روز دیگر مخلوط نشود.
 
             return races
     except Exception as e:
