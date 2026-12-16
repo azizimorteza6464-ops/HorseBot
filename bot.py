@@ -1440,7 +1440,7 @@ async def fetch_races_for_chat(chat_id, c):
 
 
 def format_round_result(round_no, res, detailed=False):
-    """Compact Telegram layout: clear picks first, compact data quality, readable runner cards."""
+    """Clean, compact Persian Telegram layout with short, consistently ordered runner cards."""
     horses = res.get("horses") or []
     w, p, s = res["w"], res["p"], res["s"]
     meta = horses[0] if horses else {}
@@ -1454,11 +1454,11 @@ def format_round_result(round_no, res, detailed=False):
         value = safe_float(value)
         return f"{value:.{places}f}" if value is not None else "—"
 
-    def runner_line(icon, label, horse):
-        return (f"{icon} <b>{label}</b>  <b>#{horse['num']} {esc(horse.get('n'))}</b>"
-                f"  <i>{num(horse.get('model_prob'))}٪ سهم مدل</i>\n")
+    def pick_line(mark, title, horse):
+        return (f"{mark} <b>{title}</b>  |  <b>#{esc(horse.get('num'))} "
+                f"{esc(horse.get('n'))}</b>  |  سهم مدل: <b>{num(horse.get('model_prob'))}٪</b>\n")
 
-    msg = f"\n🏁 <b>دور {round_no and 'R'+str(round_no)}</b>\n"
+    msg = f"\n🏁 <b>دور R{esc(round_no)}</b>\n"
     race_bits = []
     if meta.get("race_distance") is not None:
         race_bits.append(f"{esc(meta['race_distance'])} متر")
@@ -1467,24 +1467,25 @@ def format_round_result(round_no, res, detailed=False):
     if meta.get("race_start"):
         race_bits.append(f"شروع {esc(meta['race_start'])}")
     if race_bits:
-        msg += "🏟 " + " | ".join(race_bits) + "\n"
+        msg += "🏟 " + "  |  ".join(race_bits) + "\n"
 
     msg += "\n<b>🏆 انتخاب‌های مدل</b>\n"
-    msg += runner_line("🥇", "پیش‌بر", w)
-    msg += runner_line("🥈", "میان‌بر", p)
-    msg += runner_line("🥉", "پی‌بر", s)
+    msg += pick_line("🥇", "پیش‌بر", w)
+    msg += pick_line("🥈", "میان‌بر", p)
+    msg += pick_line("🥉", "پی‌بر", s)
 
     q = res.get("q")
     if q:
-        msg += ("\n👥 <b>دوقلو</b>  "
-                f"#{q['h1']['num']} {esc(q['h1'].get('n'))} + "
-                f"#{q['h2']['num']} {esc(q['h2'].get('n'))}\n")
+        msg += ("\n👥 <b>دوقلوی پیشنهادی</b>\n"
+                f"#{esc(q['h1'].get('num'))} {esc(q['h1'].get('n'))}  +  "
+                f"#{esc(q['h2'].get('num'))} {esc(q['h2'].get('n'))}\n")
         if q.get("market_odd") is not None:
-            msg += f"📈 ضریب بازار: <b>{num(q.get('market_odd'), 2)}</b>"
-        msg += f"  | سهم مدل: {num(q.get('prob'))}٪\n"
+            msg += f"ضریب بازار: <b>{num(q.get('market_odd'), 2)}</b>"
+        if q.get("prob") is not None:
+            msg += f"  |  سهم مدل: {num(q.get('prob'))}٪"
+        msg += "\n"
 
-    msg += f"\n📡 <b>کیفیت داده:</b> {esc(res.get('conf'))}\n"
-    total = res.get('runner_count', len(horses)) or len(horses) or 1
+    total = max(1, res.get('runner_count', len(horses)) or len(horses) or 1)
     coverage = [
         ("فرم", res.get("form_count", 0)),
         ("کارنامه", res.get("career_count", 0)),
@@ -1492,28 +1493,44 @@ def format_round_result(round_no, res, detailed=False):
         ("مشارکت", res.get("survey_count", 0)),
         ("دوره‌ای", res.get("dorei_count", 0)),
     ]
-    msg += "  |  ".join(f"{name} {count}/{total}" for name, count in coverage) + "\n"
+    quality = "  |  ".join(f"{name} {count}/{total}" for name, count in coverage)
+    msg += f"\n📡 <b>پوشش داده‌ها:</b> {esc(res.get('conf'))}\n{quality}\n"
     msg += "ℹ️ سهم مدل، احتمال قطعی برد نیست.\n"
 
     if detailed:
-        msg += "\n━━━━━━━━━━━━━━\n<b>📋 مشخصات اسب‌ها</b>\n"
+        msg += "\n━━━━━━━━━━━━━━\n<b>📋 فهرست اسب‌ها (رتبه مدل)</b>\n"
         for rank, h in enumerate(horses, 1):
             ranks = h.get("form_ranks") or []
-            ranks_text = "–".join(map(str, ranks[:6])) if ranks else "ثبت نشده"
+            ranks_text = " - ".join(map(str, ranks[:6])) if ranks else "ثبت نشده"
             starts = safe_int(h.get("starts")) or 0
             p1, p2, p3 = (safe_int(h.get(k)) or 0 for k in ("p1", "p2", "p3"))
-            career = f"{p1}/{p2}/{p3} از {starts}" if starts else "ثبت نشده"
-            trend = h.get("form_trend") or "نامشخص"
-            msg += (f"\n<b>{rank}. #{h['num']} {esc(h.get('n'))}</b>"
-                    f"  <i>{num(h.get('model_prob'))}٪ سهم مدل</i>\n"
-                    f"   🧾 فرم ۶ مسابقه: <code>{esc(ranks_text)}</code>  |  روند: {esc(trend)}\n"
-                    f"   🏅 کارنامه اول/دوم/سوم: {career}\n"
-                    f"   ⚖️ وزن: {esc(h.get('weight'))}  |  IOR: {esc(h.get('ior'))}"
-                    f"  |  آخرین مسابقه: {esc(h.get('days_since_last'))} روز قبل\n"
-                    f"   📊 ضرایب: {num(h.get('pishbar_odd'),2)} / {num(h.get('miyanbar_odd'),2)} / {num(h.get('paybar_odd'),2)}"
-                    f"  |  مشارکت: {num(h.get('survey_percent'))}٪\n"
-                    f"   👤 چابکسوار: {esc(h.get('j'))}\n"
-                    f"   🧑‍🏫 مربی: {esc(h.get('coach'))}  |  مالک: {esc(h.get('owner'))}\n")
+            career = f"{p1}-{p2}-{p3} از {starts}" if starts else "ثبت نشده"
+            odds = " / ".join(num(h.get(k), 2) for k in ("pishbar_odd", "miyanbar_odd", "paybar_odd"))
+            msg += (
+                f"\n<b>{rank}) #{esc(h.get('num'))} {esc(h.get('n'))}</b>"
+                f"  |  <b>{num(h.get('model_prob'))}٪</b>\n"
+                f"فرم: <code>{esc(ranks_text)}</code>  |  روند: {esc(h.get('form_trend'))}\n"
+                f"کارنامه: {career}  |  وزن: {esc(h.get('weight'))}"
+                f"  |  IOR: {esc(h.get('ior'))}\n"
+                f"ضرایب (پیش‌بر/میان‌بر/پی‌بر): <code>{odds}</code>"
+            )
+            if h.get("survey_percent") is not None:
+                msg += f"  |  مشارکت: {num(h.get('survey_percent'))}٪"
+            jockey = h.get("j")
+            coach = h.get("coach")
+            owner = h.get("owner")
+            people = []
+            if jockey not in (None, "", "نامشخص", "ناموجود"):
+                people.append("چابکسوار: " + esc(jockey))
+            if coach not in (None, "", "نامشخص", "ناموجود"):
+                people.append("مربی: " + esc(coach))
+            if owner not in (None, "", "نامشخص", "ناموجود"):
+                people.append("مالک: " + esc(owner))
+            if people:
+                msg += "\n" + "  |  ".join(people)
+            if h.get("days_since_last") is not None:
+                msg += f"\nآخرین مسابقه: {esc(h.get('days_since_last'))} روز قبل"
+            msg += "\n"
     msg += "\n━━━━━━━━━━━━━━\n"
     return msg
 
