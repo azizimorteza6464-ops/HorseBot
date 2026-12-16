@@ -8,6 +8,7 @@ import itertools
 import html
 import zipfile
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
@@ -1314,11 +1315,38 @@ async def fetch_api_races(pg):
         raise RuntimeError("روز مسابقه از API دریافت نشد")
 
     days = [d for d in days if isinstance(d, dict)]
-    candidates = [d for d in days if d.get("races")]
+
+    # مسابقه باید با تاریخ امروز ایران انتخاب شود؛ مرتب‌سازی صرفاً بر اساس
+    # featured یا جدیدترین تاریخ باعث انتخاب برنامه فردا می‌شد.
+    iran_today = datetime.now(ZoneInfo("Asia/Tehran")).date()
+
+    def _api_day_date(item):
+        raw = item.get("date") or item.get("start_at") or item.get("startAt")
+        if not raw:
+            return None
+        value = str(raw).strip()
+        try:
+            # پشتیبانی از تاریخ ISO با یا بدون ساعت و منطقه زمانی
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+        except (ValueError, TypeError):
+            try:
+                return datetime.strptime(value[:10], "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                return None
+
+    dated_today = [d for d in days if _api_day_date(d) == iran_today]
+    candidates = [d for d in dated_today if d.get("races")]
     if not candidates:
-        featured = [d for d in days if d.get("featured")]
-        candidates = featured or days
-    day = sorted(candidates, key=lambda d: (bool(d.get("featured")), str(d.get("date") or "")), reverse=True)[0]
+        # هرگز در نبود برنامه امروز، مسابقه روز آینده را به‌عنوان مسابقه امروز
+        # تحلیل نکن؛ خطای روشن بده تا کاربر جدول درست را بررسی کند.
+        available_dates = sorted({str(d.get("date"))[:10] for d in days if d.get("date")})
+        raise RuntimeError(
+            f"NO_TODAY_RACE: برای امروز ایران ({iran_today.isoformat()}) روز مسابقه‌ای در API پیدا نشد. "
+            f"تاریخ‌های دریافتی: {', '.join(available_dates[:8]) or 'نامشخص'}"
+        )
+
+    # اگر چند برنامه در یک روز وجود داشت، برنامه ویژه را در همان روز ترجیح بده.
+    day = sorted(candidates, key=lambda d: bool(d.get("featured")), reverse=True)[0]
     day_id = safe_int(day.get("id"))
     if day_id is None:
         raise RuntimeError("شناسه روز مسابقه نامعتبر است")
@@ -1437,6 +1465,14 @@ async def fetch_races_for_chat(chat_id, c):
             try:
                 races = await fetch_api_races(pg)
             except Exception as api_error:
+                if "NO_TODAY_RACE:" in str(api_error):
+                    print("No race meeting for Iran today:", repr(api_error))
+                    await c.bot.send_message(
+                        chat_id,
+                        "⚠️ برنامه مسابقات امروز در داده‌های سایت پیدا نشد؛ برای جلوگیری از تحلیل اشتباهِ مسابقه فردا، تحلیل متوقف شد.\n"
+                        + html.escape(str(api_error).replace("NO_TODAY_RACE:", ""))
+                    )
+                    return None
                 print("API race fetch failed; trying visible racecard:", repr(api_error))
                 races = await get_all_races(pg)
 
