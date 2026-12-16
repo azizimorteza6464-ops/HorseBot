@@ -44,7 +44,8 @@ SITE_URL = "https://mosharekat.asbdavani.app/"
 RACE_DATA_CACHE = None
 RACE_DATA_CACHE_AT = 0.0
 RACE_DATA_CACHE_DAY = ""
-RACE_DATA_CACHE_TTL = 90
+RACE_DATA_CACHE_TTL = 300  # 5 minutes; balance fewer requests with live-odds freshness
+RACE_FETCH_LOCK = asyncio.Lock()
 API_BASE = "https://api-mosharekat.asbdavani.app/api/v1"
 CACHE_TTL = 45
 COOLDOWN = 60
@@ -769,6 +770,9 @@ async def fetch_racecard_performance(pg):
     try:
         await pg.goto(url, timeout=90000, wait_until="domcontentloaded")
         await pg.wait_for_timeout(2500)
+        visible_text = clean_text(await pg.locator("body").inner_text())
+        if is_login_page(pg.url, visible_text):
+            raise PermissionError("AUTH_LOGIN_RACECARDS: صفحه racecards نشست ورود را نپذیرفت.")
         page_html = await pg.content()
         rows = _extract_racecard_flight_rows(page_html)
         if rows:
@@ -802,6 +806,8 @@ async def fetch_racecard_performance(pg):
               jockey:riderEl?clean(riderEl.innerText):'',source:'racecards_dom'};
           }).filter(Boolean);
         }""")
+    except PermissionError:
+        raise
     except Exception as e:
         print("racecard performance scrape failed:", repr(e))
         return []
@@ -1172,6 +1178,10 @@ async def api_get_json(pg, path):
     """GET observed site API endpoints using the authenticated browser context."""
     url = API_BASE + path
     response = await pg.context.request.get(url, timeout=45000)
+    final_url = str(response.url or "").lower()
+    content_type = (response.headers.get("content-type") or "").lower()
+    if re.search(r"/(?:login|signin|sign-in|auth/login)(?:[/?#]|$)", final_url):
+        raise PermissionError(f"AUTH_LOGIN_REDIRECT: سایت درخواست API را به صفحه ورود هدایت کرد ({path})")
     if not response.ok:
         if response.status in (401, 403):
             raise PermissionError(
@@ -1181,6 +1191,15 @@ async def api_get_json(pg, path):
     try:
         payload = await response.json()
     except Exception as exc:
+        # Some gateways return the login page with HTTP 200 instead of 401/403.
+        try:
+            body_preview = clean_text(await response.text())[:1200].lower()
+        except Exception:
+            body_preview = ""
+        login_markers = ("ورود به حساب کاربری", "لطفا وارد حساب", "لطفاً وارد حساب", "sign in to your account", "login to your account")
+        if "text/html" in content_type or any(x in body_preview for x in login_markers):
+            if any(x in body_preview for x in login_markers) or "login" in final_url:
+                raise PermissionError(f"AUTH_LOGIN_HTML: سایت به‌جای JSON صفحه ورود برگرداند ({path})") from exc
         raise RuntimeError(f"پاسخ JSON نامعتبر از {path}") from exc
     if isinstance(payload, dict) and payload.get("success") is False:
         raise RuntimeError(f"API پاسخ success=false داد: {path}")
@@ -1468,6 +1487,12 @@ async def fetch_api_races(pg):
 
 
 async def fetch_races_for_chat(chat_id, c):
+    """Share one in-flight site fetch across users/buttons; recheck cache after waiting."""
+    async with RACE_FETCH_LOCK:
+        return await _fetch_races_for_chat_locked(chat_id, c)
+
+
+async def _fetch_races_for_chat_locked(chat_id, c):
     global SITE_WEATHER_CACHE, RACE_DATA_CACHE, RACE_DATA_CACHE_AT, RACE_DATA_CACHE_DAY
     iran_day = datetime.now(ZoneInfo("Asia/Tehran")).date().isoformat()
     now_mono = time.monotonic()
@@ -1566,6 +1591,8 @@ async def fetch_races_for_chat(chat_id, c):
                                 horse[dest] = value
                         horse["performance_source"] = perf.get("source", "racecards")
                 print(f"racecard form enrichment: {matched}/{sum(len(v) for v in races.values())} runners")
+            except PermissionError:
+                raise
             except Exception as perf_error:
                 print("racecard performance enrichment skipped:", repr(perf_error))
 
@@ -1576,6 +1603,16 @@ async def fetch_races_for_chat(chat_id, c):
             RACE_DATA_CACHE_AT = time.monotonic()
             RACE_DATA_CACHE_DAY = iran_day
             return races
+    except PermissionError as e:
+        print("Site session rejected during race data fetch:", repr(e))
+        await c.bot.send_message(
+            chat_id,
+            "⚠️ نشست سایت هنگام دریافت اطلاعات مسابقه رد شد؛ سایت صفحه ورود را برگرداند. "
+            "این خطا از تحلیل اسب‌ها نیست و با تغییر شماره دور برطرف نمی‌شود.\n"
+            f"<code>{html.escape(str(e)[:700])}</code>",
+            parse_mode="HTML",
+        )
+        return None
     except Exception as e:
         await c.bot.send_message(chat_id, f"❌ دریافت جدول ناموفق بود:\n<code>{html.escape(str(e)[:800])}</code>", parse_mode="HTML")
         return None
