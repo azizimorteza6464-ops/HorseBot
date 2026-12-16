@@ -7,6 +7,7 @@ import asyncio
 import itertools
 import html
 import zipfile
+import copy
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -37,6 +38,13 @@ REF_REWARD_DAYS = 3
 TRIAL_DAYS = 1
 
 SITE_URL = "https://mosharekat.asbdavani.app/"
+
+# Cache the complete meeting briefly: each round button must not repeat
+# dozens of authenticated API requests and risk invalidating the site session.
+RACE_DATA_CACHE = None
+RACE_DATA_CACHE_AT = 0.0
+RACE_DATA_CACHE_DAY = ""
+RACE_DATA_CACHE_TTL = 90
 API_BASE = "https://api-mosharekat.asbdavani.app/api/v1"
 CACHE_TTL = 45
 COOLDOWN = 60
@@ -1460,7 +1468,15 @@ async def fetch_api_races(pg):
 
 
 async def fetch_races_for_chat(chat_id, c):
-    global SITE_WEATHER_CACHE
+    global SITE_WEATHER_CACHE, RACE_DATA_CACHE, RACE_DATA_CACHE_AT, RACE_DATA_CACHE_DAY
+    iran_day = datetime.now(ZoneInfo("Asia/Tehran")).date().isoformat()
+    now_mono = time.monotonic()
+    # Reuse the same verified meeting for consecutive round selections.
+    # This avoids re-authenticating and refetching every round on each button press.
+    if (RACE_DATA_CACHE is not None and RACE_DATA_CACHE_DAY == iran_day
+            and now_mono - RACE_DATA_CACHE_AT < RACE_DATA_CACHE_TTL):
+        return copy.deepcopy(RACE_DATA_CACHE)
+
     SITE_WEATHER_CACHE = None
     globals()["CURRENT_RACE_DAY"] = ""
     globals()["CURRENT_TRACK"] = ""
@@ -1556,6 +1572,9 @@ async def fetch_races_for_chat(chat_id, c):
             # داده‌های تکمیلی فقط از racecards و با تطبیق اسب گرفته می‌شوند؛
             # استخراج DOM دورهای صفحه اصلی حذف شد تا اطلاعات روز دیگر مخلوط نشود.
 
+            RACE_DATA_CACHE = copy.deepcopy(races)
+            RACE_DATA_CACHE_AT = time.monotonic()
+            RACE_DATA_CACHE_DAY = iran_day
             return races
     except Exception as e:
         await c.bot.send_message(chat_id, f"❌ دریافت جدول ناموفق بود:\n<code>{html.escape(str(e)[:800])}</code>", parse_mode="HTML")
