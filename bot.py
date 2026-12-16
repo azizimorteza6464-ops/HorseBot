@@ -1440,66 +1440,82 @@ async def fetch_races_for_chat(chat_id, c):
 
 
 def format_round_result(round_no, res, detailed=False):
+    """Compact Telegram layout: clear picks first, compact data quality, readable runner cards."""
+    horses = res.get("horses") or []
     w, p, s = res["w"], res["p"], res["s"]
-    meta = res["horses"][0] if res.get("horses") else {}
+    meta = horses[0] if horses else {}
+
+    def esc(value, fallback="—"):
+        if value in (None, "", "ناموجود", "نامشخص"):
+            value = fallback
+        return html.escape(str(value))
+
+    def num(value, places=1):
+        value = safe_float(value)
+        return f"{value:.{places}f}" if value is not None else "—"
+
+    def runner_line(icon, label, horse):
+        return (f"{icon} <b>{label}</b>  <b>#{horse['num']} {esc(horse.get('n'))}</b>"
+                f"  <i>{num(horse.get('model_prob'))}٪ سهم مدل</i>\n")
+
+    msg = f"\n🏁 <b>دور {round_no and 'R'+str(round_no)}</b>\n"
     race_bits = []
-    if meta.get("race_distance") is not None: race_bits.append(f"مسافت {meta['race_distance']} متر")
-    if meta.get("race_class"): race_bits.append(html.escape(str(meta['race_class'])))
-    if meta.get("race_start"): race_bits.append(f"استارت {html.escape(str(meta['race_start']))}")
-    if meta.get("race_temperature") is not None: race_bits.append(f"دمای پیست {meta['race_temperature']:.1f}°C")
-    msg = f"\n🏁 <b>دور R{round_no}</b>\n"
+    if meta.get("race_distance") is not None:
+        race_bits.append(f"{esc(meta['race_distance'])} متر")
+    if meta.get("race_class"):
+        race_bits.append(esc(meta['race_class']))
+    if meta.get("race_start"):
+        race_bits.append(f"شروع {esc(meta['race_start'])}")
     if race_bits:
         msg += "🏟 " + " | ".join(race_bits) + "\n"
-    msg += (
-        f"🥇 <b>پیش‌بر مدل:</b> {w['num']}-{html.escape(str(w['n']))} ({w['model_prob']:.1f}٪)\n"
-        f"🥈 <b>میان‌بر مدل:</b> {p['num']}-{html.escape(str(p['n']))} ({p['model_prob']:.1f}٪)\n"
-        f"🥉 <b>پی‌بر مدل:</b> {s['num']}-{html.escape(str(s['n']))} ({s['model_prob']:.1f}٪)\n"
-    )
+
+    msg += "\n<b>🏆 انتخاب‌های مدل</b>\n"
+    msg += runner_line("🥇", "پیش‌بر", w)
+    msg += runner_line("🥈", "میان‌بر", p)
+    msg += runner_line("🥉", "پی‌بر", s)
+
     q = res.get("q")
     if q:
-        msg += f"👥 <b>دوقلوی پیشنهادی:</b> {q['h1']['num']}-{html.escape(str(q['h1']['n']))} + {q['h2']['num']}-{html.escape(str(q['h2']['n']))}"
+        msg += ("\n👥 <b>دوقلو</b>  "
+                f"#{q['h1']['num']} {esc(q['h1'].get('n'))} + "
+                f"#{q['h2']['num']} {esc(q['h2'].get('n'))}\n")
         if q.get("market_odd") is not None:
-            msg += f" | ضریب بازار {q['market_odd']:.2f}"
-        msg += f" | سهم مدل {q['prob']:.1f}٪\n"
-    msg += f"📡 <b>کیفیت داده و فاصله رتبه‌های مدل:</b> {res['conf']}\n"
-    msg += (
-        f"📚 فرم: {res.get('form_count', 0)}/{res.get('runner_count', 0)} اسب"
-        f" | کارنامه: {res.get('career_count', 0)}/{res.get('runner_count', 0)}"
-        f" | ضرایب: {res.get('market_count', 0)}/{res.get('runner_count', 0)}"
-        f" | مشارکت: {res.get('survey_count', 0)}/{res.get('runner_count', 0)}"
-        f" | دوره‌ای: {res.get('dorei_count', 0)}/{res.get('runner_count', 0)}\n"
-    )
-    msg += "ℹ️ درصدها سهم نسبی مدل هستند و احتمال بردِ کالیبره‌شده یا تضمین نتیجه نیستند.\n"
-    msg += "ℹ️ وزن و IOR و نام مربی نمایش داده می‌شوند؛ تا زمان اعتبارسنجی اثرشان با نتایج واقعی، به‌تنهایی امتیاز مثبت یا منفی نمی‌گیرند.\n"
+            msg += f"📈 ضریب بازار: <b>{num(q.get('market_odd'), 2)}</b>"
+        msg += f"  | سهم مدل: {num(q.get('prob'))}٪\n"
+
+    msg += f"\n📡 <b>کیفیت داده:</b> {esc(res.get('conf'))}\n"
+    total = res.get('runner_count', len(horses)) or len(horses) or 1
+    coverage = [
+        ("فرم", res.get("form_count", 0)),
+        ("کارنامه", res.get("career_count", 0)),
+        ("ضرایب", res.get("market_count", 0)),
+        ("مشارکت", res.get("survey_count", 0)),
+        ("دوره‌ای", res.get("dorei_count", 0)),
+    ]
+    msg += "  |  ".join(f"{name} {count}/{total}" for name, count in coverage) + "\n"
+    msg += "ℹ️ سهم مدل، احتمال قطعی برد نیست.\n"
+
     if detailed:
-        msg += "\n📊 <b>رتبه‌بندی و فرم اسب‌ها</b>\n"
-        for rank, h in enumerate(res["horses"], 1):
+        msg += "\n━━━━━━━━━━━━━━\n<b>📋 مشخصات اسب‌ها</b>\n"
+        for rank, h in enumerate(horses, 1):
             ranks = h.get("form_ranks") or []
-            ranks_text = "-".join(map(str, ranks[:10])) if ranks else "سابقه فرم موجود نیست"
+            ranks_text = "–".join(map(str, ranks[:6])) if ranks else "ثبت نشده"
             starts = safe_int(h.get("starts")) or 0
             p1, p2, p3 = (safe_int(h.get(k)) or 0 for k in ("p1", "p2", "p3"))
-            career = f"{p1}-{p2}-{p3}/{starts}" if starts else "ناموجود"
-            def show_num(value, places=1):
-                return f"{value:.{places}f}" if isinstance(value, (int, float)) else "ناموجود"
-            msg += (
-                f"\n<b>{rank}. شماره {h['num']} | {html.escape(str(h['n']))}</b>"
-                f" | سهم مدل {h['model_prob']:.1f}٪\n"
-                f"   فرم اخیر: <code>{html.escape(ranks_text)}</code>"
-                f" | روند فرم: {html.escape(str(h.get('form_trend') or 'ناموجود'))}\n"
-                f"   کارنامه اول-دوم-سوم/استارت: {career}"
-                f" | درصد برد: {show_num(h.get('win_rate'))}٪"
-                f" | درصد سه مقام اول: {show_num(h.get('podium_rate'))}٪\n"
-                f"   وزن: {html.escape(str(h.get('weight') if h.get('weight') is not None else 'ناموجود'))}"
-                f" | IOR: {html.escape(str(h.get('ior') if h.get('ior') is not None else 'ناموجود'))}"
-                f" | روز از آخرین مسابقه: {html.escape(str(h.get('days_since_last') if h.get('days_since_last') is not None else 'ناموجود'))}\n"
-                f"   ضریب پیش‌بر/میان‌بر/پی‌بر: {show_num(safe_float(h.get('pishbar_odd')),2)} / {show_num(safe_float(h.get('miyanbar_odd')),2)} / {show_num(safe_float(h.get('paybar_odd')),2)}"
-                f" | مشارکت: {show_num(safe_float(h.get('survey_percent')))}٪\n"
-                f"   دوره‌ای: {show_num(safe_float(h.get('dorei_amount')),0)}"
-                f" | مالک: {html.escape(str(h.get('owner') or 'ناموجود'))}"
-                f" | مربی: {html.escape(str(h.get('coach') or 'ناموجود'))}"
-                f" | چابکسوار: {html.escape(str(h.get('j') or 'ثبت نشده'))}\n"
-            )
-    return msg + "━━━━━━━━━━━━━━\n"
+            career = f"{p1}/{p2}/{p3} از {starts}" if starts else "ثبت نشده"
+            trend = h.get("form_trend") or "نامشخص"
+            msg += (f"\n<b>{rank}. #{h['num']} {esc(h.get('n'))}</b>"
+                    f"  <i>{num(h.get('model_prob'))}٪ سهم مدل</i>\n"
+                    f"   🧾 فرم ۶ مسابقه: <code>{esc(ranks_text)}</code>  |  روند: {esc(trend)}\n"
+                    f"   🏅 کارنامه اول/دوم/سوم: {career}\n"
+                    f"   ⚖️ وزن: {esc(h.get('weight'))}  |  IOR: {esc(h.get('ior'))}"
+                    f"  |  آخرین مسابقه: {esc(h.get('days_since_last'))} روز قبل\n"
+                    f"   📊 ضرایب: {num(h.get('pishbar_odd'),2)} / {num(h.get('miyanbar_odd'),2)} / {num(h.get('paybar_odd'),2)}"
+                    f"  |  مشارکت: {num(h.get('survey_percent'))}٪\n"
+                    f"   👤 چابکسوار: {esc(h.get('j'))}\n"
+                    f"   🧑‍🏫 مربی: {esc(h.get('coach'))}  |  مالک: {esc(h.get('owner'))}\n")
+    msg += "\n━━━━━━━━━━━━━━\n"
+    return msg
 
 
 async def process_odds(
@@ -1536,7 +1552,7 @@ async def process_odds(
                 await save_to_history(res, r)
         except Exception as e:
             msg += f"\n🏁 <b>دور R{r}</b>: ⚠️ تحلیل نشد: {html.escape(clean_text(e))}\n━━━━━━━━━━━━━━\n"
-    msg += "\n⚠️ اطلاعات مفقود با صفر جایگزین نشده است. خروجی آماری است و تضمین نتیجه یا توصیه شرط‌بندی نیست."
+    msg += "\nℹ️ داده‌های ناموجود حذف شده‌اند؛ سهم مدل پیش‌بینی قطعی یا تضمین نتیجه نیست."
     await send_long_message(c, chat_id, msg)
 
 
