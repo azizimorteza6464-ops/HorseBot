@@ -79,6 +79,20 @@ def safe_int(value):
     return int(n) if n is not None else None
 
 
+def safe_bool(value):
+    """Parse API booleans without treating the string 'false' as True."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    return clean_text(value).lower() in {
+        "1", "true", "yes", "y", "بله", "آری", "scratched",
+        "withdrawn", "non_runner", "non-runner",
+    }
+
+
 PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
@@ -134,6 +148,11 @@ async def send_long_message(c, chat_id, text, max_len=3900):
 
 
 # ======================== GitHub Variables ========================
+
+async def bot_is_enabled():
+    """Centralized ON/OFF switch used by every analysis feature."""
+    return (await get_github_var("AUTO_UPDATE", "true")).strip().lower() != "false"
+
 
 async def get_github_var(var_name, default_val=""):
     if not R or not G:
@@ -261,7 +280,7 @@ async def get_weather():
             return f"🌡 دما: {temp}°C | 💨 باد: {wind} km/h"
     except Exception as e:
         print("weather fallback failed:", repr(e))
-    return "🌤 اطلاعات هوا از سایت/سرویس هواشناسی دریافت نشد."
+    return "🌤 وضعیت هوا: اطلاعات تازه از سرویس هواشناسی دریافت نشد."
 
 
 def extract_site_weather(body_text):
@@ -1045,6 +1064,10 @@ def get_main_menu(chat_id):
         ],
         [InlineKeyboardButton("🎁 دعوت از دوستان", callback_data="invite")],
         [
+            InlineKeyboardButton("📖 راهنمای ربات", callback_data="help"),
+            InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu"),
+        ],
+        [
             InlineKeyboardButton("🌤 وضعیت هوا", callback_data="weather"),
             InlineKeyboardButton("🏙 تغییر مسیر/شهر", callback_data="change_city"),
         ],
@@ -1056,27 +1079,23 @@ def get_main_menu(chat_id):
     return InlineKeyboardMarkup(keyboard)
 
 
-async def cmd_admin_panel(chat_id, c):
-    enabled = await get_github_var("AUTO_UPDATE", "true")
+async def cmd_admin_panel(chat_id, c, message=None):
+    enabled = await bot_is_enabled()
     users = await get_allowed_users_dict()
     bet = c.user_data.get("bet_amount", 0)
-    status = "🟢 روشن" if enabled.lower() == "true" else "🔴 خاموش"
-    msg = (
-        "👑 <b>پنل مدیریت</b>\n"
-        "━━━━━━━━━━━━━━\n"
-        f"⚙️ وضعیت: {status}\n"
-        f"💰 سرمایه ثبت‌شده: {bet:,} تومان\n\n"
-        "👥 <b>کاربران VIP:</b>"
-    )
-    kb = [[InlineKeyboardButton("🔄 بروزرسانی", callback_data="admin_refresh")]]
+    active = expired = 0
     now = datetime.now()
-    if not users:
-        kb.append([InlineKeyboardButton("لیست خالی است", callback_data="ignore")])
+    rows = []
     for uid, exp in users.items():
         try:
             dt = datetime.strptime(exp, "%Y-%m-%d %H:%M:%S")
-            left = (dt - now).days
-            status_txt = f"{left} روز مانده" if left >= 0 else "منقضی"
+            left_seconds = (dt - now).total_seconds()
+            if left_seconds > 0:
+                active += 1
+                status_txt = f"{max(0, int(left_seconds // 86400))} روز مانده"
+            else:
+                expired += 1
+                status_txt = "منقضی"
         except Exception:
             status_txt = "نامشخص"
         name = str(uid)
@@ -1085,18 +1104,47 @@ async def cmd_admin_panel(chat_id, c):
             name = info.first_name or name
         except Exception:
             pass
+        rows.append((uid, name, status_txt))
+
+    status = "🟢 روشن" if enabled else "🔴 خاموش"
+    msg = (
+        "👑 <b>پنل مدیریت HorseBot</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"⚙️ وضعیت تحلیل: <b>{status}</b>\n"
+        f"👥 کاربران فعال: <b>{active}</b>  |  منقضی: <b>{expired}</b>\n"
+        f"💰 سرمایه ثبت‌شده این نشست: <b>{bet:,}</b> تومان\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "برای تغییر وضعیت از دکمه‌های زیر استفاده کنید."
+    )
+    kb = [
+        [
+            InlineKeyboardButton("🟢 روشن کردن", callback_data="on"),
+            InlineKeyboardButton("🔴 خاموش کردن", callback_data="off"),
+        ],
+        [InlineKeyboardButton("🔄 بروزرسانی", callback_data="admin_refresh")],
+    ]
+    for uid, name, status_txt in rows[:20]:
+        safe_name = html.escape(str(name))[:35]
         kb.append([InlineKeyboardButton(
-            f"👤 {html.escape(str(name))} ({status_txt})", callback_data="ignore"
+            f"👤 {safe_name} | {status_txt}", callback_data="ignore"
         )])
         kb.append([
             InlineKeyboardButton("➕ تمدید ۳۰ روز", callback_data=f"adm_ren_{uid}_30"),
             InlineKeyboardButton("🚫 لغو", callback_data=f"adm_can_{uid}"),
             InlineKeyboardButton("❌ حذف", callback_data=f"adm_del_{uid}"),
         ])
-    await c.bot.send_message(
-        chat_id, msg, parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(kb),
-    )
+    if len(rows) > 20:
+        msg += f"\n\nنمایش ۲۰ کاربر از {len(rows)} کاربر."
+    kb.append([InlineKeyboardButton("🏠 بازگشت به منوی اصلی", callback_data="menu")])
+    markup = InlineKeyboardMarkup(kb)
+
+    if message is not None:
+        try:
+            await message.edit_text(msg, parse_mode="HTML", reply_markup=markup)
+            return
+        except Exception:
+            pass
+    await c.bot.send_message(chat_id, msg, parse_mode="HTML", reply_markup=markup)
 
 
 # ======================== اجرای تحلیل‌ها ========================
@@ -1265,6 +1313,7 @@ async def fetch_api_races(pg):
     if not days:
         raise RuntimeError("روز مسابقه از API دریافت نشد")
 
+    days = [d for d in days if isinstance(d, dict)]
     candidates = [d for d in days if d.get("races")]
     if not candidates:
         featured = [d for d in days if d.get("featured")]
@@ -1276,13 +1325,18 @@ async def fetch_api_races(pg):
 
     race_payload = await api_get_json(pg, f"/races/racecard?day_id={day_id}")
     race_data = _api_data(race_payload)
-    api_races = race_data.get("races", [])
+    api_races = race_data.get("races", []) if isinstance(race_data, dict) else []
+    api_races = [race for race in api_races if isinstance(race, dict)]
     if not api_races:
         raise RuntimeError("جدول مسابقات در API خالی است")
 
     global CURRENT_RACE_DAY, CURRENT_TRACK
-    CURRENT_RACE_DAY = clean_text(day.get("name"))
-    CURRENT_TRACK = clean_text((day.get("track") or {}).get("name"))
+    CURRENT_RACE_DAY = clean_text(day.get("name") or day.get("date") or "روز مسابقه")
+    track_value = day.get("track")
+    if isinstance(track_value, dict):
+        CURRENT_TRACK = clean_text(track_value.get("name") or track_value.get("title"))
+    else:
+        CURRENT_TRACK = clean_text(track_value or day.get("track_name") or "")
 
     all_data = {}
     odds_sem = asyncio.Semaphore(4)
@@ -1309,8 +1363,11 @@ async def fetch_api_races(pg):
                 dorei_map = {}
 
         entries = []
-        for runner in race.get("race_horses", []) or []:
-            num = safe_int(runner.get("number"))
+        runners = race.get("race_horses") or race.get("raceHorses") or race.get("horses") or []
+        for runner in runners:
+            if not isinstance(runner, dict):
+                continue
+            num = safe_int(runner.get("number") or runner.get("horse_number"))
             if num is None:
                 continue
             horse_odds = _odds_for_runner(odds_map, runner)
@@ -1318,13 +1375,23 @@ async def fetch_api_races(pg):
             dorei = dorei_map.get(num, {})
             entries.append({
                 "num": num,
-                "n": clean_text(runner.get("horse_name") or f"اسب {num}"),
+                "n": clean_text(
+                    runner.get("horse_name")
+                    or (runner.get("horse") or {}).get("name")
+                    or runner.get("name")
+                    or f"اسب {num}"
+                ),
                 "race_id": rid,
                 "race_status": clean_text(race.get("status")),
                 "horse_id": safe_int(runner.get("id")),
                 "external_id": clean_text(runner.get("external_id") or ""),
-                "scratched": bool(runner.get("scratched")),
-                "not_finished": bool(runner.get("not_finished")),
+                "scratched": (
+                    safe_bool(runner.get("scratched") or runner.get("is_scratched"))
+                    or clean_text(runner.get("status")).upper() in {
+                        "SCRATCHED", "WITHDRAWN", "NON_RUNNER", "NON-RUNNER"
+                    }
+                ),
+                "not_finished": safe_bool(runner.get("not_finished")),
                 "pishbar_odd": horse_odds.get("pishbar"),
                 "miyanbar_odd": horse_odds.get("miyanbar"),
                 "paybar_odd": horse_odds.get("paybar"),
@@ -1473,6 +1540,9 @@ def format_round_result(round_no, res, detailed=False):
     msg += pick_line("🥇", "پیش‌بر", w)
     msg += pick_line("🥈", "میان‌بر", p)
     msg += pick_line("🥉", "پی‌بر", s)
+    msg += f"📡 کیفیت داده: <b>{esc(res.get('conf'))}</b>  |  تعداد اسب‌ها: {len(horses)}\\n"
+    if meta.get("race_week"):
+        msg += f"🗓 {esc(meta.get('race_week'))}\\n"
 
     q = res.get("q")
     if q:
@@ -1540,7 +1610,7 @@ async def process_odds(
     chat_id, c, specific_round=None, all_rounds=False,
     bet_amount=None, is_reminder=False
 ):
-    if (await get_github_var("AUTO_UPDATE", "true")).lower() == "false" and not is_reminder:
+    if not await bot_is_enabled() and not is_reminder:
         return await c.bot.send_message(chat_id, "🛑 ربات توسط مدیریت خاموش شده است.")
     if not is_reminder:
         await c.bot.send_message(chat_id, "⏳ در حال دریافت جدول، فرم اسب‌ها، ضرایب، مشارکت و اطلاعات دوره‌ای...")
@@ -1565,7 +1635,7 @@ async def process_odds(
     for r in selected:
         try:
             res = analyze_horses([dict(x) for x in races[r]])
-            msg += format_round_result(r, res, detailed=False)
+            msg += format_round_result(r, res, detailed=(specific_round is not None))
             if specific_round is not None:
                 await save_to_history(res, r)
         except Exception as e:
@@ -1576,6 +1646,8 @@ async def process_odds(
 
 
 async def process_quinellas(chat_id, c, variant_type):
+    if not await bot_is_enabled():
+        return await c.bot.send_message(chat_id, "🛑 ربات توسط مدیریت خاموش شده است.")
     titles = {"q_safe": "🟢 دوقلوی کم‌ریسک‌تر مدل", "q_value": "💎 بررسی ارزش دوقلو", "q_lucky": "🍀 دوقلوی پرریسک"}
     await c.bot.send_message(chat_id, "⏳ در حال بررسی ضرایب دوقلو و فرم اسب‌ها...")
     races = await fetch_races_for_chat(chat_id, c)
@@ -1620,6 +1692,8 @@ async def process_quinellas(chat_id, c, variant_type):
 
 
 async def process_multileg(chat_id, c, leg_type, bet_amount=None):
+    if not await bot_is_enabled():
+        return await c.bot.send_message(chat_id, "🛑 ربات توسط مدیریت خاموش شده است.")
     await c.bot.send_message(chat_id, "⏳ در حال ساخت ترکیب پره‌ها...")
     races = await fetch_races_for_chat(chat_id, c)
     if not races:
@@ -1664,6 +1738,8 @@ async def process_multileg(chat_id, c, leg_type, bet_amount=None):
 
 
 async def process_surprises(chat_id, c, mode, bet_amount=None):
+    if not await bot_is_enabled():
+        return await c.bot.send_message(chat_id, "🛑 ربات توسط مدیریت خاموش شده است.")
     await c.bot.send_message(chat_id, "⏳ در حال بررسی اسب‌ها و ترکیب‌های شگفتی...")
     races = await fetch_races_for_chat(chat_id, c)
     if not races:
@@ -1691,9 +1767,7 @@ async def process_surprises(chat_id, c, mode, bet_amount=None):
 
 
 async def process_value_bets(chat_id, c, bet_amount=None):
-    if (
-        await get_github_var("AUTO_UPDATE", "true")
-    ).lower() == "false":
+    if not await bot_is_enabled():
         return await c.bot.send_message(chat_id, "🛑 ربات خاموش است.")
     await c.bot.send_message(chat_id, "⏳ در حال بررسی گزینه‌های ارزش...")
     races = await fetch_races_for_chat(chat_id, c)
@@ -1755,16 +1829,36 @@ async def check_expirations(bot):
         try:
             users = await get_allowed_users_dict()
             now = datetime.now()
+            try:
+                notified = json.loads(await get_github_var("EXPIRY_NOTIFIED", "{}"))
+                if not isinstance(notified, dict):
+                    notified = {}
+            except Exception:
+                notified = {}
+            changed = False
             for uid, exp in users.items():
                 try:
                     dt = datetime.strptime(exp, "%Y-%m-%d %H:%M:%S")
-                    if 0 <= (dt - now).total_seconds() <= 48 * 3600:
+                    seconds_left = (dt - now).total_seconds()
+                    if 0 < seconds_left <= 48 * 3600 and notified.get(str(uid)) != exp:
                         await bot.send_message(
                             int(uid),
-                            "⚠️ اشتراک شما کمتر از دو روز دیگر منقضی می‌شود.",
+                            "⚠️ کمتر از دو روز تا پایان اشتراک شما باقی مانده است.\n"
+                            f"زمان انقضا: {exp}\nبرای تمدید از منوی خرید اشتراک اقدام کنید.",
                         )
+                        notified[str(uid)] = exp
+                        changed = True
+                    elif seconds_left <= 0 and str(uid) in notified:
+                        notified.pop(str(uid), None)
+                        changed = True
                 except Exception:
-                    pass
+                    continue
+            for uid in list(notified):
+                if uid not in users:
+                    notified.pop(uid, None)
+                    changed = True
+            if changed:
+                await set_github_var("EXPIRY_NOTIFIED", json.dumps(notified, ensure_ascii=False))
         except Exception as e:
             print("expiration check:", e)
         await asyncio.sleep(3600)
@@ -1788,6 +1882,8 @@ async def cmd_approve(u: Update, c: C):
     try:
         _, target, days = u.message.text.split()[:3]
         days = int(days)
+        if days < 1 or days > 3650:
+            raise ValueError("days out of range")
         expiry = await add_vip_days(target, days)
         await u.message.reply_text(
             f"✅ کاربر <code>{target}</code> برای {days} روز فعال شد.\n"
@@ -1958,7 +2054,7 @@ async def cmd_debug(u: Update, c: C):
 
 # ======================== ورودی‌ها و پرداخت ========================
 
-async def handle_photo(u: Update, c: C):
+async def _forward_receipt(u: Update, c: C):
     chat_id = u.effective_chat.id
     if str(chat_id) == MY_ID:
         return
@@ -1970,11 +2066,20 @@ async def handle_photo(u: Update, c: C):
     )
     await c.bot.send_message(
         int(MY_ID),
-        f"🔔 رسید جدید\nنام: {name}\nآیدی: <code>{chat_id}</code>\n"
+        f"🔔 <b>رسید جدید اشتراک</b>\nنام: {html.escape(name)}\n"
+        f"آیدی: <code>{chat_id}</code>\n"
         f"تأیید: <code>/approve {chat_id} 30</code>",
         parse_mode="HTML",
     )
-    await u.message.reply_text("✅ رسید دریافت شد. پس از بررسی اشتراک فعال می‌شود.")
+    await u.message.reply_text("✅ رسید دریافت شد. پس از بررسی مدیر، اشتراک فعال می‌شود.")
+
+
+async def handle_photo(u: Update, c: C):
+    await _forward_receipt(u, c)
+
+
+async def handle_document(u: Update, c: C):
+    await _forward_receipt(u, c)
 
 
 async def handle_inputs(u: Update, c: C):
@@ -2007,6 +2112,35 @@ async def handle_inputs(u: Update, c: C):
             await u.message.reply_text(f"✅ یادآوری برای {mins} دقیقه دیگر تنظیم شد.")
         except Exception:
             await u.message.reply_text("❌ عددی بین ۱ تا ۱۰۰۸۰ دقیقه وارد کنید.")
+
+
+# ======================== راهنما و منوی اصلی ========================
+
+async def cmd_menu(u: Update, c: C):
+    await u.effective_message.reply_text(
+        "🏇 <b>HorseBot | مرکز تحلیل مسابقات</b>\n"
+        "برای شروع، دور مسابقه یا یکی از ابزارهای تحلیلی را انتخاب کنید.",
+        reply_markup=get_main_menu(u.effective_chat.id),
+        parse_mode="HTML",
+    )
+
+
+async def cmd_help(u: Update, c: C):
+    await u.effective_message.reply_text(
+        "📖 <b>راهنمای HorseBot</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🏁 <b>تحلیل دور</b>: رتبه‌بندی اسب‌ها بر پایه فرم، کارنامه، ضرایب و داده‌های در دسترس.\n"
+        "🥇 <b>پیش‌بر</b>: انتخاب اول مدل؛ <b>میان‌بر</b>: انتخاب دوم؛ <b>پی‌بر</b>: انتخاب سوم.\n"
+        "👥 <b>دوقلوی امن</b>: جفت با بالاترین سهم تخمینی مدل.\n"
+        "💎 <b>دوقلوی ارزش</b>: فقط در صورت وجود ضریب واقعی قابل مقایسه.\n"
+        "🍀 <b>دوقلوی شانسی</b>: ترکیب پرریسک‌تر با حداقل یک انتخاب خارج از دو رتبه اول.\n"
+        "🎯 <b>پره‌ها</b>: ترکیب انتخاب‌ها از چند دور؛ ریسک آن با تعداد دورها افزایش می‌یابد.\n"
+        "🎲 <b>شگفتی</b>: گزینه‌های غیرمنتظره‌تر مدل.\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "ℹ️ درصدها سهم نسبی مدل هستند، نه احتمال قطعی یا تضمین برد. مدل هنوز با نتایج تاریخی به‌طور کامل کالیبره نشده است.\n"
+        "برای بازگشت به امکانات، /menu را بزنید.",
+        parse_mode="HTML",
+    )
 
 
 # ======================== شروع و دعوت ========================
@@ -2043,7 +2177,7 @@ async def cmd_start(u: Update, c: C):
             "🎁 یک روز اشتراک آزمایشی برای شما فعال شد."
         )
     else:
-        welcome = "👋 خوش آمدید. ربات آماده است."
+        welcome = "🏇 <b>به HorseBot خوش آمدید.</b>\nربات آماده تحلیل مسابقات است."
     await c.bot.send_message(
         u.effective_chat.id,
         welcome,
@@ -2071,17 +2205,17 @@ async def button_callback(u: Update, c: C):
         )
 
     if data in ("on", "off") and str(chat_id) != MY_ID:
-        return await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return await query.message.reply_text("⛔ دسترسی ندارید.")
 
     now = time.time()
     key = f"{chat_id}:{data}"
     if (
         now - _last_call.get(key, 0) < COOLDOWN
-        and data not in ("bet_set", "admin_refresh")
+        and data not in ("bet_set", "admin_refresh", "admin_help", "menu", "help", "on", "off")
         and not data.startswith(("rem_", "adm_"))
     ):
         remain = int(COOLDOWN - (now - _last_call.get(key, 0)))
-        return await query.answer(f"⏳ {remain} ثانیه صبر کنید.", show_alert=True)
+        return await query.message.reply_text(f"⏳ برای اجرای دوباره این گزینه {remain} ثانیه صبر کنید.")
     _last_call[key] = now
 
     if data == "buy_sub":
@@ -2111,41 +2245,58 @@ async def button_callback(u: Update, c: C):
             f"هدیه هر دعوت: {REF_REWARD_DAYS} روز",
             parse_mode="HTML",
         )
-    elif data == "on":
-        ok = await set_github_var("AUTO_UPDATE", "true")
-        await query.message.reply_text("✅ روشن شد." if ok else "❌ ذخیره وضعیت ناموفق بود.")
-    elif data == "off":
-        ok = await set_github_var("AUTO_UPDATE", "false")
-        await query.message.reply_text("🛑 خاموش شد." if ok else "❌ ذخیره وضعیت ناموفق بود.")
+    elif data in ("on", "off"):
+        if str(chat_id) != MY_ID:
+            return await query.message.reply_text("⛔ فقط مدیر اجازه تغییر وضعیت دارد.")
+        value = "true" if data == "on" else "false"
+        ok = await set_github_var("AUTO_UPDATE", value)
+        if ok:
+            await cmd_admin_panel(chat_id, c, message=query.message)
+        else:
+            await query.message.reply_text("❌ ذخیره وضعیت در GitHub ناموفق بود.")
     elif data in ("admin_help", "admin_refresh"):
         if str(chat_id) == MY_ID:
-            if data == "admin_refresh":
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
-            await cmd_admin_panel(chat_id, c)
+            await cmd_admin_panel(chat_id, c, message=query.message)
     elif data.startswith("adm_"):
         if str(chat_id) != MY_ID:
             return
         parts = data.split("_")
+        if len(parts) < 3:
+            return await query.message.reply_text("درخواست مدیریت نامعتبر است.")
         action, uid = parts[1], parts[2]
         users = await get_allowed_users_dict()
         if action == "ren":
-            days = int(parts[3])
+            days = int(parts[3]) if len(parts) > 3 else 30
             expiry = await add_vip_days(uid, days)
-            await query.message.reply_text(f"✅ تمدید شد: {expiry}")
+            await query.message.reply_text(f"✅ اشتراک تا {expiry} تمدید شد.")
         elif action == "can":
             users[uid] = (
                 datetime.now() - timedelta(days=1)
             ).strftime("%Y-%m-%d %H:%M:%S")
             ok = await set_github_var("ALLOWED_USERS", json.dumps(users))
-            await query.message.reply_text("🚫 لغو شد." if ok else "❌ خطا در ذخیره.")
+            await query.message.reply_text("🚫 اشتراک لغو شد." if ok else "❌ خطا در ذخیره.")
         elif action == "del":
             users.pop(uid, None)
             ok = await set_github_var("ALLOWED_USERS", json.dumps(users))
-            await query.message.reply_text("❌ کاربر حذف شد." if ok else "❌ خطا در ذخیره.")
-        await cmd_admin_panel(chat_id, c)
+            await query.message.reply_text("🗑 کاربر حذف شد." if ok else "❌ خطا در ذخیره.")
+        await cmd_admin_panel(chat_id, c, message=query.message)
+    elif data == "help":
+        await c.bot.send_message(
+            chat_id,
+            "📖 <b>راهنمای HorseBot</b>\n"
+            "پیش‌بر = انتخاب اول مدل | میان‌بر = انتخاب دوم | پی‌بر = انتخاب سوم\n"
+            "دوقلوی امن = جفت با بیشترین سهم تخمینی | ارزش = فقط با ضریب واقعی\n"
+            "پره‌ها = ترکیب چند دور | شگفتی = انتخاب‌های پرریسک‌تر\n"
+            "⚠️ سهم مدل تضمین نتیجه نیست و هنوز کالیبراسیون تاریخی کامل ندارد.",
+            parse_mode="HTML",
+        )
+    elif data == "menu":
+        await c.bot.send_message(
+            chat_id,
+            "🏇 <b>منوی اصلی HorseBot</b>\nیک ابزار را انتخاب کنید:",
+            reply_markup=get_main_menu(chat_id),
+            parse_mode="HTML",
+        )
     elif data == "history":
         await cmd_history(chat_id, c)
     elif data == "weather":
@@ -2202,12 +2353,15 @@ async def main():
 
     app = AB().token(T).build()
     app.add_handler(CH("start", cmd_start))
+    app.add_handler(CH("menu", cmd_menu))
+    app.add_handler(CH("help", cmd_help))
     app.add_handler(CH("approve", cmd_approve))
     app.add_handler(CH("remove", cmd_remove))
     app.add_handler(CH("broadcast", cmd_broadcast))
     app.add_handler(CH("debug", cmd_debug))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_inputs))
 
     await app.initialize()
