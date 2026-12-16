@@ -401,6 +401,16 @@ def place_probability(probs, index, places=3):
 
 # ======================== مرورگر و استخراج جدول ========================
 
+def is_login_page(page_url, body_text):
+    """Detect an actual login route/form, not a navigation item saying ورود."""
+    url = (page_url or "").lower()
+    text = clean_text(body_text).lower()
+    if re.search(r"/(?:login|signin|sign-in|auth/login)(?:[/?#]|$)", url):
+        return True
+    phrases = ("ورود به حساب کاربری", "لطفا وارد حساب", "لطفاً وارد حساب", "sign in to your account", "login to your account")
+    return any(phrase in text for phrase in phrases)
+
+
 async def prepare_page(pg):
     await pg.wait_for_timeout(2500)
     try:
@@ -528,8 +538,8 @@ async def get_all_races(pg):
     rounds = await extract_race_columns(pg)
     if not rounds:
         body = clean_text(await pg.locator("body").inner_text())
-        if "ورود" in body or "login" in body.lower():
-            raise PermissionError("کوکی ورود معتبر نیست.")
+        if is_login_page(pg.url, body):
+            raise PermissionError("صفحه ورود نمایش داده شد؛ نشست سایت احتمالاً معتبر نیست.")
         raise ValueError("جدول دورهای مسابقه در صفحه پیدا نشد.")
 
     all_data = {}
@@ -1155,6 +1165,10 @@ async def api_get_json(pg, path):
     url = API_BASE + path
     response = await pg.context.request.get(url, timeout=45000)
     if not response.ok:
+        if response.status in (401, 403):
+            raise PermissionError(
+                f"AUTH_HTTP_{response.status}: دسترسی API رد شد؛ نشست یا مجوز ورود را بررسی کن ({path})"
+            )
         raise RuntimeError(f"API {response.status}: {path}")
     try:
         payload = await response.json()
@@ -1458,12 +1472,24 @@ async def fetch_races_for_chat(chat_id, c):
             await pg.wait_for_timeout(3500)
             body = clean_text(await pg.locator("body").inner_text())
             SITE_WEATHER_CACHE = extract_site_weather(body) or SITE_WEATHER_CACHE
-            if "ورود" in body[:500] or "login" in body[:500].lower():
-                await c.bot.send_message(chat_id, "⚠️ نشست ورود سایت منقضی شده است.")
+            if is_login_page(pg.url, body):
+                await c.bot.send_message(
+                    chat_id,
+                    "⚠️ سایت واقعاً صفحه ورود را نمایش داده است؛ نشست ورود معتبر نیست. "
+                    "لطفاً اعتبار USER_TOKEN، USER_DEVICE_ID و USER_UDI را در تنظیمات GitHub بررسی کن."
+                )
                 return None
 
             try:
                 races = await fetch_api_races(pg)
+            except PermissionError as api_error:
+                print("Site authentication failed:", repr(api_error))
+                await c.bot.send_message(
+                    chat_id,
+                    "⚠️ دسترسی API سایت رد شد (401/403). لطفاً مقادیر ورود سایت در GitHub را بررسی کن.\n"
+                    + html.escape(str(api_error))
+                )
+                return None
             except Exception as api_error:
                 if "NO_TODAY_RACE:" in str(api_error):
                     print("No race meeting for Iran today:", repr(api_error))
